@@ -1,0 +1,2229 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+JUST RAID - replica additiva primaria -> secondarie con interfaccia web cyberpunk.
+
+  * Nessuna dipendenza esterna (solo libreria standard di Python 3.8+).
+  * Le unita' PRIMARIE non vengono mai formattate ne' modificate: vengono solo lette.
+  * Le unita' SECONDARIE vengono formattate (con conferma) SOLO la prima volta che
+    vengono aggiunte, con lo stesso filesystem della primaria.
+  * Ad ogni ciclo i file presenti sulla primaria e mancanti (o piu' vecchi) sulla
+    secondaria vengono copiati. Sulla secondaria non viene MAI cancellato nulla.
+
+Avvio (servono i permessi di root per formattare e montare):
+    sudo python3 justraid.py
+    sudo python3 justraid.py --port 8480 --host 0.0.0.0
+    sudo python3 justraid.py --reset-credentials
+
+Al primo avvio chiede di scegliere nome utente e password (da terminale; se non c'e'
+un terminale, dal browser). Tutto e' salvato in config.json nella cartella dati
+(/var/lib/justraid come root): credenziali (password solo come hash), unita' primarie e
+secondarie, orario di check, opzioni, storico e versione del programma.
+"""
+
+import argparse
+import base64
+import collections
+import copy
+import datetime as dt
+import errno
+import hashlib
+import hmac
+import json
+import logging
+import logging.handlers
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+VERSION = "1.0.0"
+
+# >>> LINK DI AGGIORNAMENTO <<<
+# Per ora e' un link DUMMY (contiene la parola DUMMY, quindi viene ignorato).
+# Quando hai il repository GitHub, sostituiscilo con il link "raw" del file, es.:
+#   https://raw.githubusercontent.com/TUOUTENTE/TUOREPO/main/justraid.py
+# Si puo' anche impostare dall'interfaccia web (pannello Opzioni).
+UPDATE_URL = "https://raw.githubusercontent.com/DUMMY-USER/DUMMY-REPO/main/justraid.py"
+
+IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+MOUNT_BASE = "/mnt/justraid"
+CHUNK = 4 * 1024 * 1024
+TMP_SUFFIX = ".justraid-tmp"
+EXCLUDE_NAMES = {"lost+found", "$RECYCLE.BIN", "System Volume Information"}
+FORBIDDEN_PRIMARY = ["/", "/proc", "/sys", "/dev", "/run", "/boot", MOUNT_BASE]
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+LABEL_RE = re.compile(r"^JUSTRAID\d+$")
+BLOCKED_FS = {"swap", "linux_raid_member", "LVM2_member", "crypto_LUKS", "zfs_member",
+              "isw_raid_member", "ddf_raid_member", "bcache"}
+
+# filesystem formattabili automaticamente -> (pacchetto che fornisce mkfs)
+MKFS_SUPPORTED = {
+    "ext2": "e2fsprogs", "ext3": "e2fsprogs", "ext4": "e2fsprogs",
+    "xfs": "xfsprogs", "btrfs": "btrfs-progs", "ntfs": "ntfs-3g",
+    "exfat": "exfatprogs", "vfat": "dosfstools", "f2fs": "f2fs-tools",
+}
+
+DATA_DIR = None
+STORE = None
+MEM = None
+log = logging.getLogger("justraid")
+
+
+class UserError(Exception):
+    """Errore comprensibile da mostrare all'utente."""
+
+
+class Cancelled(Exception):
+    pass
+
+
+class NoSpace(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------
+# Utilita'
+# ----------------------------------------------------------------------------
+
+def safe(s):
+    return str(s).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def L(level, msg):
+    getattr(log, level)(safe(msg))
+
+
+def run(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           env=dict(os.environ, LC_ALL="C"), errors="replace")
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", "comando non trovato: " + cmd[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout: " + " ".join(cmd)
+
+
+class MemHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.buf = collections.deque(maxlen=1500)
+
+    def emit(self, record):
+        try:
+            self.buf.append({"t": record.created, "l": record.levelname, "m": record.getMessage()})
+        except Exception:
+            pass
+
+
+def hash_pw(pw, salt=None, iters=200000):
+    salt = salt or secrets.token_bytes(16)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, iters)
+    return {"salt": salt.hex(), "hash": h.hex(), "iter": iters}
+
+
+def check_pw(pw, rec):
+    if not rec:
+        return False
+    try:
+        h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(rec["salt"]), int(rec["iter"]))
+        return hmac.compare_digest(h.hex(), rec["hash"])
+    except Exception:
+        return False
+
+
+USER_RE = re.compile(r"^[A-Za-z0-9._-]{3,32}$")
+SETUP_LOCK = threading.Lock()
+
+
+def validate_credentials(user, pw):
+    if not USER_RE.match(user or ""):
+        raise UserError("Nome utente: da 3 a 32 caratteri tra lettere, numeri, punto, trattino e underscore")
+    if len(pw or "") < 8:
+        raise UserError("La password deve avere almeno 8 caratteri")
+    if len(pw) > 200:
+        raise UserError("Password troppo lunga (massimo 200 caratteri)")
+
+
+def check_auth(user, pw, rec):
+    if not rec:
+        return False
+    ok_pw = check_pw(pw, rec)
+    ok_user = hmac.compare_digest(user.encode("utf-8"), str(rec.get("username", "")).encode("utf-8"))
+    return ok_user and ok_pw
+
+
+def parse_version(s):
+    return tuple(int(x) for x in re.findall(r"\d+", s)[:4])
+
+
+# ----------------------------------------------------------------------------
+# Configurazione persistente
+# ----------------------------------------------------------------------------
+
+def default_config():
+    return {
+        "schema": 1,
+        "app_version": None,
+        "auth": None,
+        "counters": {"p": 0, "s": 0},
+        "primaries": [],
+        "secondaries": [],
+        "schedule": {"enabled": True, "time": "03:00", "days": [0, 1, 2, 3, 4, 5, 6], "clock_format": "24"},
+        "settings": {"update_url": "", "auto_update": True, "update_interval_h": 6, "update_modified": True},
+        "history": [],
+    }
+
+
+def merge_defaults(default, loaded):
+    out = {}
+    for k, v in default.items():
+        if k in loaded:
+            lv = loaded[k]
+            if isinstance(v, dict) and v and isinstance(lv, dict):
+                out[k] = merge_defaults(v, lv)
+            else:
+                out[k] = lv
+        else:
+            out[k] = copy.deepcopy(v)
+    for k, v in loaded.items():
+        if k not in default:
+            out[k] = v
+    return out
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.RLock()
+        self.data = self._load()
+
+    def _load(self):
+        if os.path.exists(self.path):
+            try:
+                with open(self.path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("formato non valido")
+                return merge_defaults(default_config(), loaded)
+            except Exception as e:
+                bak = self.path + ".corrotto-" + time.strftime("%Y%m%d-%H%M%S")
+                try:
+                    shutil.copy2(self.path, bak)
+                except OSError:
+                    pass
+                print("ATTENZIONE: configurazione illeggibile (%s). Copia salvata in %s" % (e, bak))
+        return default_config()
+
+    def _save_locked(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, self.path)
+
+    def save(self):
+        with self.lock:
+            self._save_locked()
+
+    def update(self, fn):
+        with self.lock:
+            fn(self.data)
+            self._save_locked()
+
+    def get(self, key):
+        with self.lock:
+            return copy.deepcopy(self.data[key])
+
+    def snapshot(self):
+        with self.lock:
+            return copy.deepcopy(self.data)
+
+
+def set_credentials(user, pw):
+    validate_credentials(user, pw)
+    rec = hash_pw(pw)
+    rec["username"] = user
+
+    def fn(d):
+        d["auth"] = rec
+        d.pop("password", None)
+    STORE.update(fn)
+
+
+def prompt_credentials():
+    import getpass
+    print("=" * 62)
+    print("  JUST RAID - prima configurazione")
+    print("  Scegli nome utente e password per l'interfaccia web")
+    print("=" * 62)
+    while True:
+        try:
+            user = input("  Nome utente: ").strip()
+            pw = getpass.getpass("  Password (minimo 8 caratteri): ")
+            pw2 = getpass.getpass("  Ripeti la password: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nConfigurazione annullata.")
+            sys.exit(1)
+        if pw != pw2:
+            print("  Le password non coincidono, riprova.\n")
+            continue
+        try:
+            set_credentials(user, pw)
+            break
+        except UserError as e:
+            print("  " + str(e) + "\n")
+    print("  Credenziali salvate in " + STORE.path)
+    print("=" * 62)
+
+
+def startup_config_check(existed, path):
+    """Confronta la versione scritta nella config con quella del programma e migra se serve."""
+    d = STORE.snapshot()
+    old = d.get("app_version") or ("1.0.0" if existed else None)
+    if old is None:
+        STORE.update(lambda x: x.__setitem__("app_version", VERSION))
+        return
+    if parse_version(old) > parse_version(VERSION):
+        msg = ("La configurazione e' stata scritta da una versione piu' recente (%s) di questa (%s): "
+               "non la modifico. Aggiorna il programma." % (old, VERSION))
+        print("ATTENZIONE: " + msg)
+        L("warning", msg)
+        return
+    legacy = bool(d.get("password") and not d.get("auth"))
+    if parse_version(old) < parse_version(VERSION) or legacy or not d.get("app_version"):
+        bak = "%s.bak-v%s" % (path, old)
+        if os.path.exists(bak):
+            bak += "-" + time.strftime("%Y%m%d-%H%M%S")
+        try:
+            shutil.copy2(path, bak)
+        except OSError:
+            bak = "(backup non riuscito)"
+
+        def fn(x):
+            if x.get("password") and not x.get("auth"):
+                rec = dict(x["password"])
+                rec["username"] = "admin"
+                x["auth"] = rec
+            x.pop("password", None)
+            x["app_version"] = VERSION
+        STORE.update(fn)
+        L("info", "Configurazione portata dalla versione %s alla %s (backup: %s)" % (
+            old if d.get("app_version") else "precedente (senza numero)", VERSION, bak))
+
+
+# ----------------------------------------------------------------------------
+# Dispositivi a blocchi
+# ----------------------------------------------------------------------------
+
+def _truthy(v):
+    return v in (True, 1, "1", "true", "True")
+
+
+def lsblk_tree():
+    base = "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MODEL,TRAN,RM,"
+    err = ""
+    for mp in ("MOUNTPOINTS", "MOUNTPOINT"):
+        rc, out, e = run(["lsblk", "-J", "-b", "-o", base + mp])
+        if rc == 0:
+            try:
+                return json.loads(out).get("blockdevices", [])
+            except ValueError as ex:
+                err = str(ex)
+        else:
+            err = e
+    raise UserError("lsblk non disponibile: " + safe(err).strip())
+
+
+def flatten_devices():
+    tree = lsblk_tree()
+    nodes = {}
+
+    def walk(n, parent, top):
+        path = n.get("path") or ("/dev/" + str(n.get("name")))
+        info = nodes.get(path)
+        if "mountpoints" in n:
+            mps = n.get("mountpoints") or []
+        else:
+            mps = [n.get("mountpoint")]
+        mps = [m for m in mps if m]
+        if info is None:
+            info = {
+                "path": path, "name": n.get("name") or "", "type": n.get("type") or "",
+                "size": int(n.get("size") or 0), "fstype": n.get("fstype") or "",
+                "label": n.get("label") or "", "uuid": n.get("uuid") or "",
+                "model": (n.get("model") or "").strip(), "tran": n.get("tran") or "",
+                "rm": _truthy(n.get("rm")), "mountpoints": [], "children": [], "tops": set(),
+            }
+            nodes[path] = info
+        info["mountpoints"] = sorted(set(info["mountpoints"]) | set(mps))
+        info["tops"].add(top)
+        if parent and path not in nodes[parent]["children"]:
+            nodes[parent]["children"].append(path)
+        for c in n.get("children") or []:
+            walk(c, path, top)
+
+    for d in tree:
+        top = d.get("path") or ("/dev/" + str(d.get("name")))
+        walk(d, None, top)
+    return nodes
+
+
+_NODES_CACHE = {"ts": 0.0, "nodes": None}
+_NODES_LOCK = threading.Lock()
+
+
+def get_nodes(max_age=0):
+    with _NODES_LOCK:
+        if _NODES_CACHE["nodes"] is not None and time.time() - _NODES_CACHE["ts"] <= max_age:
+            return _NODES_CACHE["nodes"]
+        nodes = flatten_devices()
+        _NODES_CACHE["nodes"] = nodes
+        _NODES_CACHE["ts"] = time.time()
+        return nodes
+
+
+def subtree_mounts(nodes, path, seen=None):
+    if seen is None:
+        seen = set()
+    if path in seen or path not in nodes:
+        return []
+    seen.add(path)
+    res = [m for m in nodes[path]["mountpoints"] if m.startswith("/")]
+    for c in nodes[path]["children"]:
+        res += subtree_mounts(nodes, c, seen)
+    return res
+
+
+def find_node_by_uuid(nodes, uuid):
+    u = (uuid or "").lower()
+    if not u:
+        return None
+    for n in nodes.values():
+        if n["uuid"] and n["uuid"].lower() == u and n["type"] in ("part", "disk"):
+            return n
+    return None
+
+
+def probe_device(dev):
+    """Lettura diretta della firma del filesystem (indipendente da udev)."""
+    rc, out, _ = run(["blkid", "-p", "-o", "export", dev], timeout=30)
+    if rc != 0:
+        return None
+    kv = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    return {"uuid": kv.get("UUID", ""), "fstype": kv.get("TYPE", ""), "label": kv.get("LABEL", "")}
+
+
+def resolve_node(nodes, uuid):
+    node = find_node_by_uuid(nodes, uuid)
+    if node:
+        return node
+    rc, out, _ = run(["blkid", "-U", uuid], timeout=20)
+    if rc == 0 and out.strip():
+        return nodes.get(out.strip().splitlines()[0].strip())
+    return None
+
+
+_PINFO = {}
+
+
+def primary_info(path, max_age=30):
+    c = _PINFO.get(path)
+    if c and time.time() - c["ts"] <= max_age:
+        return c["v"]
+    try:
+        nodes = get_nodes(8)
+    except UserError:
+        nodes = {}
+    src, fs_mnt = "", ""
+    rc, out, _ = run(["findmnt", "-n", "-o", "SOURCE", "-T", path])
+    if rc == 0 and out.strip():
+        src = re.sub(r"\[.*\]\s*$", "", out.strip().splitlines()[0].strip())
+    rc, out, _ = run(["findmnt", "-n", "-o", "FSTYPE", "-T", path])
+    if rc == 0 and out.strip():
+        fs_mnt = out.strip().splitlines()[0].strip()
+    node = nodes.get(src)
+    if node is None and src.startswith("/dev/"):
+        rs = os.path.realpath(src)
+        for p, n in nodes.items():
+            if os.path.realpath(p) == rs:
+                node = n
+                break
+    tops = set(node["tops"]) if node else set()
+    fs = (node["fstype"] if node and node["fstype"] else fs_mnt)
+    if fs == "fuseblk":
+        fs = "ntfs"
+    v = {"source": src, "fstype": fs, "tops": tops}
+    _PINFO[path] = {"ts": time.time(), "v": v}
+    return v
+
+
+def list_candidates(cfg, nodes):
+    protected = set()
+    for p in cfg["primaries"]:
+        if os.path.isdir(p["path"]):
+            protected |= primary_info(p["path"])["tops"]
+    protected |= primary_info("/")["tops"]
+    registered = {s["uuid"].lower() for s in cfg["secondaries"] if s.get("uuid")}
+    out = []
+    for path in sorted(nodes):
+        n = nodes[path]
+        if n["type"] not in ("disk", "part"):
+            continue
+        reason = ""
+        mounts = subtree_mounts(nodes, path)
+        if n["type"] == "disk" and n["children"]:
+            reason = "il disco ha partizioni: scegli una partizione"
+        elif mounts:
+            reason = "montata su " + mounts[0]
+        elif n["tops"] & protected:
+            reason = "stesso disco della primaria o del sistema"
+        elif n["uuid"] and n["uuid"].lower() in registered:
+            reason = "gia' registrata"
+        elif n["fstype"] in BLOCKED_FS:
+            reason = "contiene " + n["fstype"]
+        elif n["size"] < 64 * 1024 * 1024:
+            reason = "troppo piccola"
+        out.append({
+            "path": path, "name": n["name"], "type": n["type"], "size": n["size"],
+            "fstype": n["fstype"], "label": n["label"], "uuid": n["uuid"],
+            "model": n["model"], "tran": n["tran"], "rm": n["rm"],
+            "eligible": not reason, "reason": reason,
+        })
+    return out
+
+
+def enrich_candidate(cfg, c):
+    """Completa con una lettura diretta (blkid) i dati che lsblk/udev non hanno ancora."""
+    pr = probe_device(c["path"])
+    c = dict(c)
+    if pr:
+        for k in ("uuid", "fstype", "label"):
+            if pr[k] and not c[k]:
+                c[k] = pr[k]
+    registered = {x["uuid"].lower() for x in cfg["secondaries"] if x.get("uuid")}
+    if c["uuid"] and c["uuid"].lower() in registered:
+        c["eligible"] = False
+        c["reason"] = "gia' registrata"
+    return c
+
+
+def list_mounts(nodes):
+    res = []
+    skip_prefix = ("/boot", "/snap", "/var/snap", "/run", "/sys", "/proc", "/dev", MOUNT_BASE)
+    for n in nodes.values():
+        for m in n["mountpoints"]:
+            if not m.startswith("/") or m == "/":
+                continue
+            if any(m == p or m.startswith(p + "/") for p in skip_prefix):
+                continue
+            if n["fstype"]:
+                res.append({"path": m, "fstype": n["fstype"], "size": n["size"], "source": n["path"]})
+    return sorted(res, key=lambda x: x["path"])
+
+
+def mkfs_cmd(fs, dev, label, whole_disk=False):
+    if fs in ("ext2", "ext3", "ext4"):
+        return ["mkfs." + fs, "-F", "-L", label, dev]
+    if fs == "xfs":
+        return ["mkfs.xfs", "-f", "-L", label, dev]
+    if fs == "btrfs":
+        return ["mkfs.btrfs", "-f", "-L", label, dev]
+    if fs == "ntfs":
+        return ["mkfs.ntfs", "-F", "-f", "-L", label, dev]
+    if fs == "exfat":
+        return ["mkfs.exfat", "-L", label, dev]
+    if fs == "vfat":
+        cmd = ["mkfs.vfat", "-F", "32", "-n", label]
+        if whole_disk:
+            cmd.append("-I")
+        return cmd + [dev]
+    if fs == "f2fs":
+        return ["mkfs.f2fs", "-f", "-l", label, dev]
+    raise UserError("Filesystem non supportato: " + fs)
+
+
+# ----------------------------------------------------------------------------
+# Montaggio secondarie
+# ----------------------------------------------------------------------------
+
+class MountedSecondary:
+    def __init__(self, sec):
+        self.sec = sec
+        self.mp = None
+        self.we_mounted = False
+
+    def __enter__(self):
+        nodes = get_nodes(0)
+        node = resolve_node(nodes, self.sec["uuid"])
+        if not node:
+            raise UserError("Unita' non collegata (UUID %s)" % self.sec["uuid"])
+        mps = [m for m in node["mountpoints"] if m.startswith("/")]
+        if mps:
+            self.mp = mps[0]
+        else:
+            if not IS_ROOT:
+                raise UserError("Servono i permessi di root per montare le unita'")
+            mp = os.path.join(MOUNT_BASE, self.sec["id"])
+            os.makedirs(mp, exist_ok=True)
+            rc, out, err = run(["mount", node["path"], mp], timeout=120)
+            if rc != 0:
+                try:
+                    os.rmdir(mp)
+                except OSError:
+                    pass
+                raise UserError("Montaggio fallito: " + safe(err or out).strip())
+            self.mp = mp
+            self.we_mounted = True
+        if not os.access(self.mp, os.W_OK):
+            self.__exit__(None, None, None)
+            raise UserError("L'unita' e' montata in sola lettura o senza permessi di scrittura")
+        return self
+
+    def __exit__(self, *a):
+        if self.we_mounted and self.mp:
+            try:
+                os.sync()
+            except Exception:
+                pass
+            ok = False
+            err = ""
+            for _ in range(5):
+                rc, _o, err = run(["umount", self.mp], timeout=60)
+                if rc == 0:
+                    ok = True
+                    break
+                time.sleep(1.5)
+            if ok:
+                try:
+                    os.rmdir(self.mp)
+                except OSError:
+                    pass
+            else:
+                L("warning", "Smontaggio non riuscito per %s: %s" % (self.mp, safe(err).strip()))
+            self.we_mounted = False
+        return False
+
+
+# ----------------------------------------------------------------------------
+# Motore di sincronizzazione
+# ----------------------------------------------------------------------------
+
+JOB = {"running": False}
+JOB_LOCK = threading.Lock()
+RUN_LOCK = threading.Lock()
+
+
+def jset(**kw):
+    with JOB_LOCK:
+        JOB.update(kw)
+
+
+def jadd(**kw):
+    with JOB_LOCK:
+        for k, v in kw.items():
+            JOB[k] = JOB.get(k, 0) + v
+
+
+def job_snapshot():
+    with JOB_LOCK:
+        return dict(JOB)
+
+
+class Ctl:
+    def check(self):
+        if JOB.get("cancel"):
+            raise Cancelled()
+
+
+def new_stats():
+    return {"scanned": 0, "new": 0, "updated": 0, "bytes": 0, "errors": 0, "skipped": 0}
+
+
+def excluded_name(name):
+    return name in EXCLUDE_NAMES or name.startswith(".Trash-")
+
+
+def _chown_like(src_st, dst):
+    if IS_ROOT:
+        try:
+            os.lchown(dst, src_st.st_uid, src_st.st_gid)
+        except OSError:
+            pass
+
+
+def copy_file(src, dst, src_st, ctl, st):
+    tmp = dst + TMP_SUFFIX
+    try:
+        with open(src, "rb") as fi, open(tmp, "wb") as fo:
+            while True:
+                ctl.check()
+                buf = fi.read(CHUNK)
+                if not buf:
+                    break
+                fo.write(buf)
+                st["bytes"] += len(buf)
+                jadd(bytes=len(buf))
+            fo.flush()
+        try:
+            shutil.copymode(src, tmp)
+        except OSError:
+            pass
+        try:
+            os.utime(tmp, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+        except OSError:
+            pass
+        _chown_like(src_st, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def sync_tree(src_root, dst_root, update_modified, ctl, st):
+    src_root = os.path.realpath(src_root)
+    if os.stat(src_root).st_dev == os.stat(dst_root).st_dev:
+        raise UserError("La secondaria e' sullo stesso volume della primaria: operazione bloccata")
+    logged = {"copy": 0, "err": 0}
+
+    def note_err(msg):
+        st["errors"] += 1
+        jadd(errors=1)
+        if logged["err"] < 100:
+            L("error", msg)
+        elif logged["err"] == 100:
+            L("error", "Troppi errori: i successivi non vengono piu' elencati")
+        logged["err"] += 1
+
+    def note_copy(kind, rel):
+        if logged["copy"] < 300:
+            L("info", "%s: %s" % (kind, rel))
+        elif logged["copy"] == 300:
+            L("info", "Molti file copiati: i successivi non vengono piu' elencati")
+        logged["copy"] += 1
+
+    def do_symlink(full, dst):
+        try:
+            if os.path.lexists(dst):
+                return
+            os.symlink(os.readlink(full), dst)
+            st["new"] += 1
+            jadd(new=1)
+        except OSError as e:
+            note_err("Link simbolico non copiato %s: %s" % (full, e.strerror or e))
+
+    def on_walk_error(e):
+        note_err("Impossibile leggere %s: %s" % (getattr(e, "filename", "?"), getattr(e, "strerror", e)))
+
+    for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, onerror=on_walk_error):
+        ctl.check()
+        rel = os.path.relpath(dirpath, src_root)
+        rel = "" if rel == "." else rel
+        ddir = os.path.join(dst_root, rel) if rel else dst_root
+        try:
+            if rel and not os.path.isdir(ddir):
+                os.makedirs(ddir, exist_ok=True)
+                try:
+                    dst_st = os.stat(dirpath)
+                    shutil.copymode(dirpath, ddir)
+                    _chown_like(dst_st, ddir)
+                except OSError:
+                    pass
+            if not os.path.isdir(ddir):
+                raise OSError("non e' una cartella")
+        except OSError as e:
+            note_err("Cartella non creata %s: %s" % (ddir, getattr(e, "strerror", None) or e))
+            dirnames[:] = []
+            continue
+
+        keep = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            if excluded_name(d):
+                continue
+            if os.path.islink(full):
+                do_symlink(full, os.path.join(ddir, d))
+                continue
+            if os.path.ismount(full):
+                L("info", "Saltato punto di mount: %s" % full)
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+
+        for f in filenames:
+            ctl.check()
+            if excluded_name(f) or f.endswith(TMP_SUFFIX):
+                continue
+            full = os.path.join(dirpath, f)
+            dst = os.path.join(ddir, f)
+            relf = os.path.join(rel, f) if rel else f
+            st["scanned"] += 1
+            jadd(scanned=1)
+            try:
+                sst = os.lstat(full)
+                if stat.S_ISLNK(sst.st_mode):
+                    do_symlink(full, dst)
+                    continue
+                if not stat.S_ISREG(sst.st_mode):
+                    st["skipped"] += 1
+                    continue
+                try:
+                    dstat = os.lstat(dst)
+                except FileNotFoundError:
+                    dstat = None
+                kind = None
+                if dstat is None:
+                    kind = "new"
+                elif not stat.S_ISREG(dstat.st_mode):
+                    note_err("Conflitto (non e' un file sulla secondaria): %s" % relf)
+                    continue
+                elif update_modified and (dstat.st_size != sst.st_size or sst.st_mtime - dstat.st_mtime > 2.0):
+                    kind = "updated"
+                if kind is None:
+                    continue
+                jset(file=relf)
+                copy_file(full, dst, sst, ctl, st)
+                st[kind] += 1
+                jadd(**{kind: 1})
+                note_copy("nuovo" if kind == "new" else "aggiornato", relf)
+            except Cancelled:
+                raise
+            except OSError as e:
+                if e.errno == errno.ENOSPC:
+                    raise NoSpace()
+                note_err("Errore su %s: %s" % (relf, e.strerror or e))
+            except Exception as e:
+                note_err("Errore su %s: %s" % (relf, e))
+    return st
+
+
+def validate_primary_runtime(path):
+    if not os.path.isdir(path):
+        raise UserError("La primaria non e' raggiungibile: " + path)
+    if not os.access(path, os.R_OK | os.X_OK):
+        raise UserError("Nessun permesso di lettura sulla primaria: " + path)
+
+
+def run_cycle(trigger):
+    cfg = STORE.snapshot()
+    secs = cfg["secondaries"]
+    upd_mod = bool(cfg["settings"].get("update_modified", True))
+    with JOB_LOCK:
+        JOB.clear()
+        JOB.update({
+            "running": True, "trigger": trigger, "started": time.time(), "finished": None,
+            "total": len(secs), "index": 0, "current": "", "current_id": "", "phase": "avvio",
+            "scanned": 0, "new": 0, "updated": 0, "bytes": 0, "errors": 0, "file": "", "cancel": False,
+        })
+    L("info", "Ciclo di controllo avviato (%s)" % trigger)
+    started = time.time()
+    results = []
+    ctl = Ctl()
+    if not secs:
+        L("warning", "Nessuna unita' secondaria configurata: niente da fare")
+    for i, sec in enumerate(secs):
+        jset(index=i + 1, current=sec["name"], current_id=sec["id"], phase="preparazione", file="")
+        res = {"id": sec["id"], "name": sec["name"], "status": "ok", "message": "",
+               "new": 0, "updated": 0, "bytes": 0, "errors": 0, "scanned": 0, "free": None, "total": None}
+        st = new_stats()
+        stop = False
+        try:
+            if JOB.get("cancel"):
+                raise Cancelled()
+            prim = next((p for p in cfg["primaries"] if p["id"] == sec["primary_id"]), None)
+            if not prim:
+                raise UserError("Primaria associata non trovata")
+            validate_primary_runtime(prim["path"])
+            jset(phase="montaggio")
+            with MountedSecondary(sec) as mnt:
+                jset(phase="confronto e copia")
+                sync_tree(prim["path"], mnt.mp, upd_mod, ctl, st)
+                jset(phase="chiusura")
+                try:
+                    du = shutil.disk_usage(mnt.mp)
+                    res["free"], res["total"] = du.free, du.total
+                except OSError:
+                    pass
+            if st["errors"]:
+                res["status"] = "warn"
+                res["message"] = "%d file non copiati" % st["errors"]
+        except Cancelled:
+            res.update(status="annullato", message="Annullato dall'utente")
+            stop = True
+        except NoSpace:
+            res.update(status="errore", message="Spazio esaurito sulla secondaria")
+            L("error", "%s: spazio esaurito sulla secondaria" % sec["name"])
+        except UserError as e:
+            res.update(status="errore", message=str(e))
+            L("error", "%s: %s" % (sec["name"], e))
+        except Exception as e:
+            res.update(status="errore", message="Errore imprevisto: %s" % e)
+            L("error", "%s: errore imprevisto: %s" % (sec["name"], e))
+        for k in ("new", "updated", "bytes", "errors", "scanned"):
+            res[k] = st[k]
+        results.append(res)
+        L("info", "%s: %s - %d nuovi, %d aggiornati, %s copiati, %d errori%s" % (
+            sec["name"], res["status"], res["new"], res["updated"], fmt_bytes(res["bytes"]), res["errors"],
+            (" - " + res["message"]) if res["message"] else ""))
+        if stop:
+            break
+    ok = all(r["status"] == "ok" for r in results)
+    entry = {"ts": started, "duration": round(time.time() - started, 1), "trigger": trigger,
+             "ok": ok, "results": results}
+
+    def persist(d):
+        d["history"].insert(0, entry)
+        del d["history"][50:]
+        for r in results:
+            for s in d["secondaries"]:
+                if s["id"] == r["id"]:
+                    s["last"] = {"ts": started, "status": r["status"], "message": r["message"],
+                                 "new": r["new"], "updated": r["updated"], "bytes": r["bytes"],
+                                 "errors": r["errors"], "free": r["free"], "total": r["total"]}
+    try:
+        STORE.update(persist)
+    except Exception as e:
+        L("error", "Salvataggio storico fallito: %s" % e)
+    jset(running=False, finished=time.time(), phase="inattivo", current="", current_id="", file="")
+    L("info", "Ciclo terminato in %.1f s" % entry["duration"])
+
+
+def fmt_bytes(n):
+    v = float(n or 0)
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if v < 1024 or u == "TB":
+            return ("%d %s" % (v, u)) if u == "B" else ("%.1f %s" % (v, u))
+        v /= 1024.0
+    return "%d B" % n
+
+
+def _job_main(trigger):
+    try:
+        run_cycle(trigger)
+    except Exception as e:
+        L("error", "Ciclo interrotto da errore imprevisto: %s" % e)
+        jset(running=False, finished=time.time(), phase="inattivo", current="", current_id="", file="")
+    finally:
+        RUN_LOCK.release()
+
+
+def start_job(trigger):
+    if not RUN_LOCK.acquire(blocking=False):
+        return False
+    try:
+        threading.Thread(target=_job_main, args=(trigger,), daemon=True).start()
+    except Exception:
+        RUN_LOCK.release()
+        raise
+    return True
+
+
+# ----------------------------------------------------------------------------
+# Pianificazione
+# ----------------------------------------------------------------------------
+
+def next_run(sch, now=None):
+    if not sch.get("enabled") or not sch.get("days"):
+        return None
+    now = now or dt.datetime.now()
+    hh, mm = [int(x) for x in sch["time"].split(":")]
+    for add in range(0, 9):
+        day = (now + dt.timedelta(days=add)).date()
+        cand = dt.datetime.combine(day, dt.time(hh, mm))
+        if cand > now and cand.weekday() in sch["days"]:
+            return cand
+    return None
+
+
+def scheduler_loop():
+    last_key = None
+    while True:
+        time.sleep(10)
+        try:
+            sch = STORE.get("schedule")
+            if not sch["enabled"]:
+                continue
+            now = dt.datetime.now()
+            if now.weekday() in sch["days"] and now.strftime("%H:%M") == sch["time"]:
+                key = now.strftime("%Y-%m-%d %H:%M")
+                if key != last_key:
+                    last_key = key
+                    if start_job("pianificato"):
+                        L("info", "Check pianificato partito")
+                    else:
+                        L("warning", "Check pianificato saltato: un ciclo e' gia' in corso")
+        except Exception as e:
+            L("error", "Errore nello scheduler: %s" % e)
+
+
+# ----------------------------------------------------------------------------
+# Aggiornamento automatico
+# ----------------------------------------------------------------------------
+
+UPD = {"checked": None, "status": "Mai controllato", "remote_version": None,
+       "available": False, "error": None, "configured": False}
+UPD_LOCK = threading.Lock()
+
+
+def effective_update_url():
+    u = (STORE.get("settings").get("update_url") or "").strip()
+    if not u or "DUMMY" in u.upper():
+        u = UPDATE_URL
+    return u
+
+
+def is_dummy_url(u):
+    return (not u) or "DUMMY" in u.upper()
+
+
+def http_get_text(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "JustRaid/" + VERSION})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = r.read(2 * 1024 * 1024 + 1)
+    if len(data) > 2 * 1024 * 1024:
+        raise UserError("File remoto troppo grande")
+    return data.decode("utf-8")
+
+
+def _restart():
+    try:
+        L("info", "Riavvio per applicare l'aggiornamento")
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    except Exception as e:
+        L("error", "Riavvio fallito: %s (riavvia il servizio a mano)" % e)
+        try:
+            RUN_LOCK.release()
+        except Exception:
+            pass
+
+
+def _apply_update(src, rv):
+    if not RUN_LOCK.acquire(blocking=False):
+        raise UserError("Un ciclo di replica e' in corso: riprovo piu' tardi")
+    script = os.path.abspath(__file__)
+    new = script + ".new"
+    try:
+        with open(new, "w", encoding="utf-8") as f:
+            f.write(src)
+        rc, out, err = run([sys.executable, new, "--selftest"], timeout=30)
+        if rc != 0 or "JUSTRAID-SELFTEST-OK" not in out:
+            raise UserError("Il nuovo file non ha superato il selftest: aggiornamento annullato")
+        shutil.copy2(script, script + ".bak")
+        try:
+            shutil.copy2(STORE.path, os.path.join(DATA_DIR, "config.json.pre-update-v" + VERSION))
+        except OSError:
+            pass
+        try:
+            shutil.copymode(script, new)
+        except OSError:
+            pass
+        os.replace(new, script)
+    except BaseException:
+        RUN_LOCK.release()
+        try:
+            if os.path.exists(new):
+                os.remove(new)
+        except OSError:
+            pass
+        raise
+    L("info", "Aggiornamento installato: %s -> %s (backup: %s.bak)" % (VERSION, rv, script))
+    UPD["status"] = "Aggiornato alla %s: riavvio in corso" % rv
+    threading.Timer(1.5, _restart).start()
+
+
+def check_update(apply=False):
+    with UPD_LOCK:
+        url = effective_update_url()
+        UPD["checked"] = time.time()
+        if is_dummy_url(url):
+            UPD.update(status="Link di aggiornamento non ancora configurato (dummy)",
+                       remote_version=None, available=False, error=None, configured=False)
+            return dict(UPD)
+        UPD["configured"] = True
+        try:
+            if not url.lower().startswith("https://"):
+                raise UserError("Il link deve iniziare con https://")
+            src = http_get_text(url)
+            m = re.search(r'^VERSION\s*=\s*"(\d+(?:\.\d+){0,3})"', src, re.M)
+            if not m:
+                raise UserError("Il file remoto non contiene VERSION")
+            if "JUST RAID" not in src or not re.search(r"^def main\(", src, re.M):
+                raise UserError("Il file remoto non sembra JUST RAID")
+            try:
+                compile(src, "justraid_remote.py", "exec")
+            except SyntaxError as e:
+                raise UserError("Il file remoto contiene errori di sintassi (riga %s)" % e.lineno)
+            rv = m.group(1)
+            avail = parse_version(rv) > parse_version(VERSION)
+            UPD.update(remote_version=rv, available=avail, error=None,
+                       status=("Disponibile la versione " + rv) if avail else ("Aggiornato (" + VERSION + ")"))
+            if avail and apply:
+                _apply_update(src, rv)
+        except UserError as e:
+            UPD.update(error=str(e), status="Errore: " + str(e))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            UPD.update(error=safe(e), status="Aggiornamento non raggiungibile: " + safe(e), available=False)
+        return dict(UPD)
+
+
+def updater_loop():
+    time.sleep(90)
+    while True:
+        try:
+            st = STORE.get("settings")
+            if st["auto_update"]:
+                last = UPD.get("checked") or 0
+                if time.time() - last >= st["update_interval_h"] * 3600:
+                    check_update(True)
+        except Exception as e:
+            L("error", "Errore nell'updater: %s" % e)
+        time.sleep(60)
+
+
+# ----------------------------------------------------------------------------
+# API
+# ----------------------------------------------------------------------------
+
+PENDING = {}
+PENDING_LOCK = threading.Lock()
+CONFIRM_LOCK = threading.Lock()
+
+
+def build_state():
+    cfg = STORE.snapshot()
+    nodes = {}
+    lsblk_error = None
+    try:
+        nodes = get_nodes(8)
+    except UserError as e:
+        lsblk_error = str(e)
+    prim_out = []
+    for p in cfg["primaries"]:
+        d = {"id": p["id"], "name": p["name"], "path": p["path"], "exists": os.path.isdir(p["path"]),
+             "source": "", "fstype": "", "total": None, "used": None}
+        if d["exists"]:
+            try:
+                du = shutil.disk_usage(p["path"])
+                d["total"], d["used"] = du.total, du.used
+            except OSError:
+                pass
+            try:
+                info = primary_info(p["path"])
+                d["source"], d["fstype"] = info["source"], info["fstype"]
+            except Exception:
+                pass
+        prim_out.append(d)
+    sec_out = []
+    for s in cfg["secondaries"]:
+        d = dict(s)
+        node = find_node_by_uuid(nodes, s["uuid"]) if nodes else None
+        d["connected"] = bool(node)
+        d["device"] = node["path"] if node else ""
+        mps = [m for m in node["mountpoints"] if m.startswith("/")] if node else []
+        d["mounted_at"] = mps[0] if mps else ""
+        if mps:
+            try:
+                du = shutil.disk_usage(mps[0])
+                d["free"], d["total"] = du.free, du.total
+            except OSError:
+                pass
+        sec_out.append(d)
+    nr = next_run(cfg["schedule"])
+    now = time.time()
+    return {
+        "version": VERSION,
+        "now": now,
+        "tz_offset": time.localtime(now).tm_gmtoff or 0,
+        "hostname": socket.gethostname(),
+        "is_root": IS_ROOT,
+        "lsblk_error": lsblk_error,
+        "data_dir": DATA_DIR,
+        "cfg": {"primaries": prim_out, "secondaries": sec_out,
+                "schedule": cfg["schedule"], "settings": cfg["settings"]},
+        "effective_update_url": effective_update_url(),
+        "next_run": ({"date": nr.strftime("%Y-%m-%d"), "time": nr.strftime("%H:%M"), "weekday": nr.weekday()}
+                     if nr else None),
+        "job": job_snapshot(),
+        "update": dict(UPD),
+        "history": cfg["history"][:15],
+        "log": list(MEM.buf)[-150:],
+    }
+
+
+def api_devices(_b=None):
+    cfg = STORE.snapshot()
+    nodes = get_nodes(0)
+    return {"devices": list_candidates(cfg, nodes), "mounts": list_mounts(nodes)}
+
+
+def validate_primary_path(path):
+    if not path or not os.path.isabs(path):
+        raise UserError("Inserisci un percorso assoluto (es. /srv/dati)")
+    path = os.path.normpath(path)
+    real = os.path.realpath(path)
+    if not os.path.isdir(real):
+        raise UserError("La cartella non esiste: " + path)
+    for bad in FORBIDDEN_PRIMARY:
+        if real == bad or (bad != "/" and real.startswith(bad + "/")):
+            raise UserError("Percorso non consentito come primaria: " + path)
+    if DATA_DIR and (real == DATA_DIR or real.startswith(DATA_DIR + "/")):
+        raise UserError("Non puoi usare la cartella dati di JUST RAID come primaria")
+    if not os.access(real, os.R_OK | os.X_OK):
+        raise UserError("Nessun permesso di lettura su " + path)
+    return path, real
+
+
+def api_primary_add(b):
+    path, real = validate_primary_path(str(b.get("path", "")).strip())
+    name = str(b.get("name", "")).strip()[:40] or os.path.basename(real.rstrip("/")) or real
+    cfg = STORE.snapshot()
+    for p in cfg["primaries"]:
+        other = os.path.realpath(p["path"])
+        if other == real or real.startswith(other + "/") or other.startswith(real + "/"):
+            raise UserError("Percorso gia' coperto dalla primaria '%s' (%s)" % (p["name"], p["path"]))
+    holder = {}
+
+    def fn(d):
+        d["counters"]["p"] += 1
+        pid = "p%d" % d["counters"]["p"]
+        holder["p"] = {"id": pid, "name": name, "path": path, "added": time.time()}
+        d["primaries"].append(holder["p"])
+    STORE.update(fn)
+    L("info", "Primaria aggiunta: %s (%s)" % (name, path))
+    return {"primary": holder["p"]}
+
+
+def api_primary_remove(b):
+    pid = str(b.get("id", ""))
+    cfg = STORE.snapshot()
+    if not any(p["id"] == pid for p in cfg["primaries"]):
+        raise UserError("Primaria non trovata")
+    if any(s["primary_id"] == pid for s in cfg["secondaries"]):
+        raise UserError("Rimuovi prima le secondarie collegate a questa primaria")
+    STORE.update(lambda d: d.__setitem__("primaries", [p for p in d["primaries"] if p["id"] != pid]))
+    L("info", "Primaria rimossa dalla configurazione (nessun dato toccato)")
+    return {}
+
+
+def api_secondary_remove(b):
+    sid = str(b.get("id", ""))
+    cfg = STORE.snapshot()
+    sec = next((s for s in cfg["secondaries"] if s["id"] == sid), None)
+    if not sec:
+        raise UserError("Secondaria non trovata")
+    STORE.update(lambda d: d.__setitem__("secondaries", [s for s in d["secondaries"] if s["id"] != sid]))
+    L("info", "Secondaria '%s' rimossa dalla configurazione (dati sul disco intatti)" % sec["name"])
+    return {}
+
+
+def api_secondary_prepare(b):
+    device = str(b.get("device", ""))
+    pid = str(b.get("primary_id", ""))
+    cfg = STORE.snapshot()
+    prim = next((p for p in cfg["primaries"] if p["id"] == pid), None)
+    if not prim:
+        raise UserError("Seleziona una primaria valida")
+    if not os.path.isdir(prim["path"]):
+        raise UserError("La primaria non e' raggiungibile: " + prim["path"])
+    info = primary_info(prim["path"], max_age=0)
+    fs = info["fstype"]
+    if fs not in MKFS_SUPPORTED:
+        raise UserError("Filesystem della primaria non gestito per la formattazione automatica: '%s'. Supportati: %s"
+                        % (fs or "sconosciuto", ", ".join(sorted(MKFS_SUPPORTED))))
+    nodes = get_nodes(0)
+    cands = {c["path"]: c for c in list_candidates(cfg, nodes)}
+    c = cands.get(device)
+    if not c:
+        raise UserError("Dispositivo non trovato")
+    c = enrich_candidate(cfg, c)
+    if not c["eligible"]:
+        raise UserError("Dispositivo non selezionabile: " + c["reason"])
+    adopt = bool(LABEL_RE.match(c["label"]) and c["fstype"] == fs and c["uuid"])
+    if not adopt:
+        binary = mkfs_cmd(fs, "x", "x")[0]
+        if not shutil.which(binary):
+            raise UserError("Manca %s: installa il pacchetto %s" % (binary, MKFS_SUPPORTED[fs]))
+        if not shutil.which("wipefs"):
+            raise UserError("Manca wipefs (pacchetto util-linux)")
+    if not IS_ROOT:
+        raise UserError("Servono i permessi di root: avvia JUST RAID con sudo")
+    warnings = []
+    try:
+        du = shutil.disk_usage(prim["path"])
+        if c["size"] < du.used:
+            warnings.append("La secondaria (%s) e' piu' piccola dello spazio usato sul volume primario (%s)."
+                            % (fmt_bytes(c["size"]), fmt_bytes(du.used)))
+    except OSError:
+        pass
+    if not adopt and (c["fstype"] or c["label"]):
+        warnings.append("Contiene gia' dati: filesystem '%s', etichetta '%s'." % (c["fstype"] or "-", c["label"] or "-"))
+    token = secrets.token_urlsafe(16)
+    with PENDING_LOCK:
+        for k in [k for k, v in PENDING.items() if v["exp"] < time.time()]:
+            PENDING.pop(k, None)
+        PENDING[token] = {"device": device, "size": c["size"], "uuid": c["uuid"], "fstype": c["fstype"],
+                          "label": c["label"], "primary_id": pid, "fs": fs, "adopt": adopt,
+                          "exp": time.time() + 300}
+    return {"token": token, "device": device, "size": c["size"], "model": c["model"], "tran": c["tran"],
+            "current_fs": c["fstype"], "current_label": c["label"], "target_fs": fs, "adopt": adopt,
+            "will_format": not adopt, "primary": {"id": prim["id"], "name": prim["name"], "path": prim["path"]},
+            "warnings": warnings, "confirm_word": os.path.basename(device)}
+
+
+def api_secondary_confirm(b):
+    token = str(b.get("token", ""))
+    typed = str(b.get("typed", "")).strip()
+    with CONFIRM_LOCK:
+        with PENDING_LOCK:
+            pend = PENDING.get(token)
+        if not pend or pend["exp"] < time.time():
+            with PENDING_LOCK:
+                PENDING.pop(token, None)
+            raise UserError("Richiesta scaduta: ripeti la selezione")
+        if not pend["adopt"] and typed != os.path.basename(pend["device"]):
+            raise UserError("Conferma errata: scrivi esattamente '%s'" % os.path.basename(pend["device"]))
+        with PENDING_LOCK:
+            PENDING.pop(token, None)
+        return _do_confirm(pend)
+
+
+def _do_confirm(pend):
+    cfg = STORE.snapshot()
+    prim = next((p for p in cfg["primaries"] if p["id"] == pend["primary_id"]), None)
+    if not prim:
+        raise UserError("La primaria selezionata non esiste piu'")
+    if primary_info(prim["path"], max_age=0)["fstype"] != pend["fs"]:
+        raise UserError("Il filesystem della primaria e' cambiato: ripeti la selezione")
+    dev = pend["device"]
+    fs = pend["fs"]
+    nodes = get_nodes(0)
+    cands = {c["path"]: c for c in list_candidates(cfg, nodes)}
+    c = cands.get(dev)
+    if c:
+        c = enrich_candidate(cfg, c)
+    if (not c or not c["eligible"] or c["size"] != pend["size"] or c["uuid"] != pend["uuid"]
+            or c["fstype"] != pend["fstype"] or c["label"] != pend["label"]):
+        raise UserError("Il dispositivo e' cambiato dopo la selezione: ripeti l'operazione")
+    num = cfg["counters"]["s"] + 1
+    sid = "s%d" % num
+    adopt = pend["adopt"]
+    label = pend["label"] if adopt else "JUSTRAID%d" % num
+    if not adopt:
+        L("warning", "FORMATTAZIONE di %s in %s (etichetta %s)" % (dev, fs, label))
+        rc, out, err = run(["wipefs", "-a", dev], timeout=120)
+        if rc != 0:
+            raise UserError("wipefs fallito: " + safe(err or out).strip()[-300:])
+        rc, out, err = run(mkfs_cmd(fs, dev, label, whole_disk=(c["type"] == "disk")), timeout=1800)
+        if rc != 0:
+            raise UserError("Formattazione fallita: " + safe(err or out).strip()[-400:])
+        run(["udevadm", "settle", "--timeout=10"], timeout=20)
+    node = None
+    for _ in range(12):
+        nodes = get_nodes(0)
+        n = nodes.get(dev)
+        if n:
+            if not (n["uuid"] and n["fstype"]):
+                pr = probe_device(dev)
+                if pr:
+                    n = dict(n, uuid=pr["uuid"], fstype=pr["fstype"], label=pr["label"])
+            if n["uuid"] and n["fstype"] == fs and (adopt or n["label"] == label):
+                node = n
+                break
+        time.sleep(0.7)
+    if not node:
+        raise UserError("Impossibile leggere UUID/filesystem dopo la preparazione del disco")
+    with MountedSecondary({"id": sid, "uuid": node["uuid"]}) as mnt:
+        marker = os.path.join(mnt.mp, ".justraid-unit.json")
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                json.dump({"id": sid, "primary": prim["path"], "created": time.time(), "by": "JUST RAID " + VERSION}, f)
+        except OSError as e:
+            raise UserError("Scrittura di prova fallita sulla nuova unita': %s" % (e.strerror or e))
+    entry = {"id": sid, "name": "Secondaria %d" % num, "uuid": node["uuid"], "fstype": fs, "label": label,
+             "primary_id": prim["id"], "size": node["size"], "model": node["model"], "added": time.time(), "last": None}
+
+    def fn(d):
+        d["counters"]["s"] = max(d["counters"]["s"], num)
+        d["secondaries"].append(entry)
+    STORE.update(fn)
+    L("info", "Secondaria '%s' aggiunta (%s, %s, primaria %s)%s" % (
+        entry["name"], dev, fs, prim["name"], " - gia' inizializzata, nessuna formattazione" if adopt else ""))
+    return {"secondary": entry, "formatted": not adopt}
+
+
+def api_schedule(b):
+    enabled = bool(b.get("enabled"))
+    t = str(b.get("time", ""))
+    days = b.get("days")
+    fmt = str(b.get("clock_format", "24"))
+    if not TIME_RE.match(t):
+        raise UserError("Orario non valido")
+    if not isinstance(days, list) or any((not isinstance(x, int)) or x < 0 or x > 6 for x in days):
+        raise UserError("Giorni non validi")
+    days = sorted(set(days))
+    if enabled and not days:
+        raise UserError("Seleziona almeno un giorno")
+    if fmt not in ("12", "24"):
+        fmt = "24"
+    STORE.update(lambda d: d["schedule"].update({"enabled": enabled, "time": t, "days": days, "clock_format": fmt}))
+    L("info", "Pianificazione salvata: %s alle %s" % ("attiva" if enabled else "disattivata", t))
+    return {}
+
+
+def api_settings(b):
+    url = str(b.get("update_url", "")).strip()
+    if url and not url.lower().startswith("https://"):
+        raise UserError("Il link di aggiornamento deve iniziare con https://")
+    try:
+        interval = int(b.get("update_interval_h", 6))
+    except (TypeError, ValueError):
+        raise UserError("Intervallo non valido")
+    if interval < 1 or interval > 168:
+        raise UserError("L'intervallo deve essere tra 1 e 168 ore")
+    st = {"update_url": url, "auto_update": bool(b.get("auto_update")),
+          "update_interval_h": interval, "update_modified": bool(b.get("update_modified"))}
+    STORE.update(lambda d: d["settings"].update(st))
+    L("info", "Opzioni salvate")
+    return {}
+
+
+def api_check(_b):
+    if not start_job("manuale"):
+        raise UserError("Un ciclo e' gia' in corso")
+    return {"started": True}
+
+
+def api_cancel(_b):
+    if not JOB.get("running"):
+        raise UserError("Nessun ciclo in corso")
+    jset(cancel=True)
+    L("warning", "Annullamento richiesto")
+    return {}
+
+
+def api_update_check(_b):
+    return {"update": check_update(False)}
+
+
+def api_update_apply(_b):
+    return {"update": check_update(True)}
+
+
+def api_setup(b):
+    with SETUP_LOCK:
+        if STORE.get("auth"):
+            raise UserError("Credenziali gia' impostate")
+        user = str(b.get("username", "")).strip()
+        set_credentials(user, str(b.get("password", "")))
+    L("info", "Credenziali iniziali impostate (utente %s)" % user)
+    return {}
+
+
+ROUTES = {
+    "/api/setup": api_setup,
+    "/api/primary/add": api_primary_add,
+    "/api/primary/remove": api_primary_remove,
+    "/api/secondary/prepare": api_secondary_prepare,
+    "/api/secondary/confirm": api_secondary_confirm,
+    "/api/secondary/remove": api_secondary_remove,
+    "/api/schedule": api_schedule,
+    "/api/settings": api_settings,
+    "/api/check": api_check,
+    "/api/cancel": api_cancel,
+    "/api/update/check": api_update_check,
+    "/api/update/apply": api_update_apply,
+}
+
+
+# ----------------------------------------------------------------------------
+# Server HTTP
+# ----------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "JustRaid"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, status, body, ctype="application/json; charset=utf-8", headers=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode("utf-8")
+        elif isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self):
+        h = self.headers.get("Authorization", "")
+        ok = False
+        if h.startswith("Basic "):
+            try:
+                user, _, pw = base64.b64decode(h[6:]).decode("utf-8").partition(":")
+                ok = check_auth(user, pw, STORE.get("auth"))
+            except Exception:
+                ok = False
+        if not ok:
+            time.sleep(1)
+            self._send(401, {"ok": False, "error": "Autenticazione richiesta"},
+                       headers={"WWW-Authenticate": 'Basic realm="JUST RAID", charset="UTF-8"'})
+        return ok
+
+    def do_GET(self):
+        try:
+            path = urlparse(self.path).path
+            if not STORE.get("auth"):
+                if path in ("/", "/index.html"):
+                    self._send(200, SETUP_PAGE.replace("__VERSION__", VERSION), "text/html; charset=utf-8")
+                else:
+                    self._send(403, {"ok": False, "error": "Configurazione iniziale non completata"})
+                return
+            if not self._authorized():
+                return
+            if path in ("/", "/index.html"):
+                self._send(200, PAGE.replace("__VERSION__", VERSION), "text/html; charset=utf-8")
+            elif path == "/api/state":
+                self._send(200, dict(build_state(), ok=True))
+            elif path == "/api/devices":
+                self._send(200, dict(api_devices(), ok=True))
+            else:
+                self._send(404, {"ok": False, "error": "Non trovato"})
+        except UserError as e:
+            self._send(400, {"ok": False, "error": str(e)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            L("error", "Errore GET %s: %s" % (self.path, e))
+            try:
+                self._send(500, {"ok": False, "error": "Errore interno: " + safe(e)})
+            except Exception:
+                pass
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length < 0 or length > 1024 * 1024:
+                self.close_connection = True
+                self._send(413, {"ok": False, "error": "Richiesta troppo grande"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            path = urlparse(self.path).path
+            if STORE.get("auth"):
+                if not self._authorized():
+                    return
+            elif path != "/api/setup":
+                self._send(403, {"ok": False, "error": "Configurazione iniziale non completata"})
+                return
+            if self.headers.get("X-JustRaid") != "1":
+                self._send(403, {"ok": False, "error": "Richiesta non valida"})
+                return
+            fn = ROUTES.get(path)
+            if not fn:
+                self._send(404, {"ok": False, "error": "Non trovato"})
+                return
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+            except ValueError:
+                self._send(400, {"ok": False, "error": "JSON non valido"})
+                return
+            if not isinstance(body, dict):
+                self._send(400, {"ok": False, "error": "JSON non valido"})
+                return
+            res = fn(body) or {}
+            self._send(200, dict(res, ok=True))
+        except UserError as e:
+            self._send(400, {"ok": False, "error": str(e)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            L("error", "Errore POST %s: %s" % (self.path, e))
+            try:
+                self._send(500, {"ok": False, "error": "Errore interno: " + safe(e)})
+            except Exception:
+                pass
+
+
+# ----------------------------------------------------------------------------
+# Interfaccia web
+# ----------------------------------------------------------------------------
+
+PAGE = r"""<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JUST//RAID</title>
+<style>
+:root{
+  --void:#07060d;--panel:#0e0c1c;--panel2:#15122b;--line:#2b2650;
+  --cyan:#00f0ff;--mag:#ff2a6d;--yel:#fcee0a;--green:#05ffa1;
+  --txt:#d9e6ff;--dim:#7f88ab;
+  --mono:ui-monospace,"Cascadia Mono","DejaVu Sans Mono",Consolas,"Courier New",monospace;
+  --head:"Bahnschrift","Rajdhani","Arial Narrow","Roboto Condensed","Liberation Sans Narrow",Impact,sans-serif;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{background:var(--void)}
+body{margin:0;min-height:100vh;color:var(--txt);font:14px/1.45 var(--mono);
+  background:
+   radial-gradient(900px 500px at 85% -10%,rgba(255,42,109,.13),transparent 60%),
+   radial-gradient(800px 500px at -10% 10%,rgba(0,240,255,.10),transparent 60%),
+   linear-gradient(rgba(0,240,255,.035) 1px,transparent 1px) 0 0/40px 40px,
+   linear-gradient(90deg,rgba(0,240,255,.035) 1px,transparent 1px) 0 0/40px 40px,
+   var(--void);}
+.scan{position:fixed;inset:0;pointer-events:none;z-index:50;
+  background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0,rgba(0,0,0,0) 2px,rgba(0,0,0,.18) 3px)}
+header.top{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+  padding:18px 28px;border-bottom:1px solid var(--line)}
+.logo{margin:0;font:700 38px/1 var(--head);letter-spacing:.08em}
+.logo .a{color:var(--yel)} .logo .s{color:var(--mag);margin:0 2px} .logo .b{color:var(--cyan)}
+.logo{animation:glitch 1.1s steps(1) 1}
+@keyframes glitch{
+  0%{text-shadow:3px 0 var(--mag),-3px 0 var(--cyan);transform:translateX(0)}
+  15%{text-shadow:-4px 0 var(--mag),4px 0 var(--cyan);transform:translateX(3px)}
+  30%{text-shadow:2px 0 var(--mag),-2px 0 var(--cyan);transform:translateX(-2px)}
+  45%{text-shadow:none;transform:translateX(0)}
+  60%{text-shadow:5px 0 var(--mag),-5px 0 var(--cyan);transform:translateX(-4px)}
+  75%,100%{text-shadow:none;transform:translateX(0)}}
+.meta{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:13px}
+.clock{color:var(--cyan);font-size:18px;letter-spacing:.06em}
+.pill{padding:2px 10px;border:1px solid var(--line);color:var(--dim);
+  clip-path:polygon(0 0,calc(100% - 7px) 0,100% 7px,100% 100%,7px 100%,0 calc(100% - 7px))}
+.pill.run{color:var(--void);background:var(--yel);border-color:var(--yel)}
+.ver{color:var(--dim)}
+.dim{color:var(--dim)} .small{font-size:12px}
+#banners .ban{margin:12px 28px 0;padding:10px 14px;border-left:3px solid var(--mag);background:rgba(255,42,109,.09)}
+.grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:22px;padding:22px 28px}
+@media(max-width:980px){.grid{grid-template-columns:1fr;padding:16px}header.top{padding:14px 16px}#banners .ban{margin:10px 16px 0}.logp{margin:0 16px 24px!important}}
+.col{display:flex;flex-direction:column;gap:22px;min-width:0}
+.panel{position:relative;background:linear-gradient(180deg,var(--panel2),var(--panel));
+  border:1px solid var(--line);border-left:3px solid var(--cyan);padding:16px 18px 18px;
+  clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px))}
+.panel>h2{margin:0 0 12px;font:600 20px/1.1 var(--head);letter-spacing:.05em;color:var(--cyan);display:flex;align-items:center;justify-content:space-between;gap:10px}
+.panel>h2 .btn{font-size:12px}
+.hero{border-left-color:var(--yel);display:grid;grid-template-columns:1fr auto;gap:20px;align-items:center}
+@media(max-width:620px){.hero{grid-template-columns:1fr}}
+.state{font:700 34px/1 var(--head);letter-spacing:.04em}
+.state.run{color:var(--yel)} .state.idle{color:var(--green)}
+.sub{margin:6px 0 12px;color:var(--dim);min-height:20px;word-break:break-all}
+.meter{height:6px;background:var(--line);overflow:hidden;position:relative}
+.meter i{position:absolute;inset:0;width:0;background:var(--yel)}
+.meter.run i{width:35%;animation:sweep 1.2s linear infinite}
+@keyframes sweep{from{left:-35%}to{left:100%}}
+.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px 16px;margin:14px 0 0}
+.stats div{min-width:0}
+.stats dt{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stats dd{margin:0;font:600 20px/1.2 var(--head);color:var(--txt)}
+.stats dd.bad{color:var(--mag)}
+@media(max-width:620px){.stats{grid-template-columns:repeat(3,1fr)}}
+.hero-r{display:flex;flex-direction:column;align-items:stretch;gap:10px;min-width:190px}
+.next{color:var(--dim);font-size:12px;text-align:center}
+.btn{appearance:none;border:0;cursor:pointer;font:600 14px var(--head);letter-spacing:.06em;
+  padding:9px 18px;color:#000;background:var(--yel);
+  clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px));
+  transition:filter .12s,transform .12s}
+.btn:hover:not(:disabled){filter:brightness(1.15);transform:translate(-1px,-1px)}
+.btn:focus-visible,.in:focus-visible,.chip:focus-visible,select:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.btn:disabled{opacity:.35;cursor:not-allowed}
+.btn.big{font-size:20px;padding:16px 22px}
+.btn.sm{padding:5px 12px;font-size:13px}
+.btn.cy{background:var(--cyan)} .btn.danger{background:var(--mag);color:#fff}
+.btn.ghost{background:transparent;color:var(--txt);box-shadow:inset 0 0 0 1px var(--line)}
+.in,select.in{width:100%;margin:4px 0;padding:8px 10px;background:#080716;color:var(--txt);border:1px solid var(--line);font:13px var(--mono);border-radius:0}
+.in:focus{border-color:var(--cyan)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.chip{background:transparent;color:var(--cyan);border:1px solid var(--line);padding:3px 9px;font:12px var(--mono);cursor:pointer}
+.chip.on{background:var(--cyan);color:#000;border-color:var(--cyan)}
+.card{border:1px solid var(--line);background:rgba(0,0,0,.25);padding:11px 13px;margin-top:10px;position:relative}
+.card.active{border-color:var(--yel);box-shadow:0 0 14px rgba(252,238,10,.25)}
+.card .row{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.card .nm{font:600 17px var(--head);letter-spacing:.04em}
+.card .pth{color:var(--cyan);word-break:break-all;font-size:13px}
+.card .ln{color:var(--dim);font-size:12px;margin-top:4px;word-break:break-word}
+.tag{display:inline-block;padding:0 7px;font-size:12px;border:1px solid var(--line);color:var(--dim);margin-left:6px}
+.tag.ok{color:var(--green);border-color:var(--green)} .tag.bad{color:var(--mag);border-color:var(--mag)} .tag.warn{color:var(--yel);border-color:var(--yel)}
+.bar{height:4px;background:var(--line);margin-top:7px}
+.bar i{display:block;height:100%;background:var(--cyan)}
+.link{height:3px;margin:8px 0 2px;background:repeating-linear-gradient(90deg,var(--line) 0 8px,transparent 8px 14px)}
+.card.active .link{background:repeating-linear-gradient(90deg,var(--yel) 0 8px,transparent 8px 14px);background-size:14px 3px;animation:flow .5s linear infinite}
+@keyframes flow{to{background-position:14px 0}}
+.empty{color:var(--dim);padding:10px 0}
+.x{background:none;border:0;color:var(--dim);cursor:pointer;font:20px/1 var(--mono);padding:0 4px}
+.x:hover{color:var(--mag)}
+.trash{background:none;border:1px solid var(--line);color:var(--dim);cursor:pointer;font:12px var(--mono);padding:2px 8px}
+.trash:hover{color:var(--mag);border-color:var(--mag)}
+.fld{display:flex;align-items:center;gap:10px;margin:8px 0;flex-wrap:wrap}
+.fld label{color:var(--dim)}
+.fld input[type=checkbox],.fld input[type=radio]{accent-color:var(--cyan);width:16px;height:16px}
+.time{display:flex;align-items:center;gap:6px}
+.time select{width:auto;min-width:64px;margin:0}
+.big-t{font:700 26px var(--head);color:var(--yel);letter-spacing:.05em}
+.hist{margin-top:8px;border-top:1px dashed var(--line);padding-top:8px}
+.hist .h1{display:flex;justify-content:space-between;gap:8px}
+.logp{margin:0 28px 28px}
+.log{height:260px;overflow:auto;background:#05040c;border:1px solid var(--line);padding:8px 10px;font-size:12px;white-space:pre-wrap;word-break:break-word}
+.log .e{color:var(--mag)} .log .w{color:var(--yel)} .log .i{color:var(--txt)} .log .t{color:var(--dim)}
+.overlay{position:fixed;inset:0;background:rgba(3,2,8,.82);display:flex;align-items:center;justify-content:center;z-index:100;padding:14px}
+.modal{width:min(720px,100%);max-height:92vh;overflow:auto;background:var(--panel);border:1px solid var(--cyan);box-shadow:0 0 30px rgba(0,240,255,.2)}
+.modal-h{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);font:600 20px var(--head);color:var(--cyan);letter-spacing:.05em}
+.mbody{padding:14px 16px 18px;display:flex;flex-direction:column;gap:8px}
+.err{color:var(--mag);min-height:18px;word-break:break-word}
+.warnbox{border-left:3px solid var(--mag);background:rgba(255,42,109,.1);padding:10px 12px}
+.infobox{border-left:3px solid var(--cyan);background:rgba(0,240,255,.07);padding:10px 12px}
+.drow{display:grid;grid-template-columns:24px 1.1fr .7fr 1fr 1fr;gap:8px;align-items:center;padding:7px 8px;border:1px solid var(--line);margin-top:6px;cursor:pointer;font-size:12px}
+.drow:hover:not(.off){border-color:var(--cyan)} .drow.off{opacity:.45;cursor:not-allowed}
+.drow .dn{color:var(--cyan)} .drow .why{grid-column:2/-1;color:var(--mag)}
+@media(max-width:620px){.drow{grid-template-columns:24px 1fr 1fr}}
+#toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:200;max-width:min(420px,calc(100vw - 32px))}
+.toast{padding:10px 14px;background:var(--panel2);border-left:3px solid var(--cyan);box-shadow:0 0 18px rgba(0,0,0,.6);word-break:break-word}
+.toast.ok{border-color:var(--green)} .toast.err{border-color:var(--mag)}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="scan" aria-hidden="true"></div>
+<header class="top">
+  <h1 class="logo" aria-label="JUST RAID"><span class="a">JUST</span><span class="s">//</span><span class="b">RAID</span></h1>
+  <div class="meta"><span id="host" class="dim"></span><span id="clock" class="clock">--:--:--</span><span id="pill" class="pill">...</span><span class="ver">v__VERSION__</span></div>
+</header>
+<div id="banners"></div>
+<main class="grid">
+  <div class="col">
+    <section class="panel hero">
+      <div>
+        <div class="state idle" id="state">In attesa</div>
+        <div class="sub" id="substate"></div>
+        <div class="meter" id="meter"><i></i></div>
+        <dl class="stats">
+          <div><dt>Scansionati</dt><dd id="st-scanned">0</dd></div>
+          <div><dt>Nuovi</dt><dd id="st-new">0</dd></div>
+          <div><dt>Aggiornati</dt><dd id="st-updated">0</dd></div>
+          <div><dt>Copiati</dt><dd id="st-bytes">0 B</dd></div>
+          <div><dt>Errori</dt><dd id="st-errors">0</dd></div>
+        </dl>
+      </div>
+      <div class="hero-r">
+        <button class="btn big" id="btn-check">Check manuale</button>
+        <button class="btn ghost" id="btn-cancel" hidden>Annulla ciclo</button>
+        <div class="next" id="next"></div>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>Unità primarie <button class="btn sm cy" id="btn-addp">Aggiungi</button></h2>
+      <div id="primaries"></div>
+    </section>
+    <section class="panel">
+      <h2>Unità secondarie <button class="btn sm cy" id="btn-adds">Aggiungi</button></h2>
+      <div id="secondaries"></div>
+    </section>
+  </div>
+  <div class="col">
+    <section class="panel"><h2>Pianificazione</h2><div id="sched"></div></section>
+    <section class="panel"><h2>Opzioni</h2><div id="opts"></div></section>
+    <section class="panel"><h2>Aggiornamenti</h2><div id="upd"></div></section>
+    <section class="panel"><h2>Ultimi cicli</h2><div id="hist"></div></section>
+  </div>
+</main>
+<section class="panel logp"><h2>Registro</h2><div id="log" class="log"></div></section>
+<div id="toasts"></div>
+<noscript><div class="ban" style="margin:20px;color:#ff2a6d">Serve JavaScript per usare JUST RAID.</div></noscript>
+<script>
+"use strict";
+var S = null, schedDraft = null, schedDirty = false, optsDirty = false;
+var DAYS = ["Lun","Mar","Mer","Gio","Ven","Sab","Dom"];
+function $(s, r){ return (r || document).querySelector(s); }
+function pad(n){ return String(n).padStart(2, "0"); }
+function h(tag, props){
+  var e = document.createElement(tag), val;
+  if (props) Object.keys(props).forEach(function(k){
+    var v = props[k];
+    if (v === false || v == null) return;
+    if (k === "class") e.className = v;
+    else if (k === "value") val = v;
+    else if (k.slice(0,2) === "on" && typeof v === "function") e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  });
+  for (var i = 2; i < arguments.length; i++) add(e, arguments[i]);
+  if (val !== undefined) e.value = val;
+  return e;
+}
+function add(e, kid){
+  if (kid == null || kid === false) return;
+  if (Array.isArray(kid)) { kid.forEach(function(k){ add(e, k); }); return; }
+  e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+}
+function fmtBytes(n){
+  if (n == null) return "—";
+  var u = ["B","KB","MB","GB","TB"], i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1){ v /= 1024; i++; }
+  return (i === 0 ? String(v) : v.toFixed(v >= 100 ? 0 : 1)) + " " + u[i];
+}
+function fmtTime(hhmm, fmt){
+  var p = hhmm.split(":"), hh = Number(p[0]), mm = Number(p[1]);
+  if (fmt === "12"){ var ap = hh < 12 ? "AM" : "PM"; var h12 = hh % 12 === 0 ? 12 : hh % 12; return pad(h12) + ":" + pad(mm) + " " + ap; }
+  return pad(hh) + ":" + pad(mm);
+}
+function shifted(epoch){ return new Date((epoch + S.tz_offset) * 1000); }
+function fmtStamp(epoch){
+  var d = shifted(epoch), fmt = S.cfg.schedule.clock_format;
+  return pad(d.getUTCDate()) + "/" + pad(d.getUTCMonth() + 1) + " " + fmtTime(pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()), fmt);
+}
+function toast(msg, kind){
+  var t = h("div", {class: "toast " + (kind || "")}, msg);
+  $("#toasts").append(t);
+  setTimeout(function(){ t.remove(); }, 6000);
+}
+async function api(path, body){
+  var opt = body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json", "X-JustRaid": "1"}, body: JSON.stringify(body)};
+  var r = await fetch(path, opt), j;
+  try { j = await r.json(); } catch (e) { throw new Error("Risposta non valida (" + r.status + ")"); }
+  if (!r.ok || j.ok === false) throw new Error(j.error || ("Errore " + r.status));
+  return j;
+}
+function modal(title, body){
+  var ov = h("div", {class: "overlay"}, h("div", {class: "modal", role: "dialog", "aria-modal": "true"},
+    h("div", {class: "modal-h"}, h("span", null, title), h("button", {class: "x", "aria-label": "Chiudi", onclick: function(){ ov.remove(); }}, "×")),
+    body));
+  ov.addEventListener("mousedown", function(e){ if (e.target === ov) ov.remove(); });
+  document.body.append(ov);
+  return {close: function(){ ov.remove(); }, el: ov};
+}
+document.addEventListener("keydown", function(e){
+  if (e.key === "Escape"){ var o = document.querySelectorAll(".overlay"); if (o.length) o[o.length - 1].remove(); }
+});
+
+/* ---------- render ---------- */
+var SIGS = {};
+function changed(name, data){
+  var sig = JSON.stringify(data);
+  if (SIGS[name] === sig) return false;
+  SIGS[name] = sig; return true;
+}
+function render(){
+  renderHeader(); renderJob();
+  if (changed("units", [S.cfg.primaries, S.cfg.secondaries, S.job.running, S.job.current_id, S.cfg.schedule.clock_format])) renderUnits();
+  renderSchedule(); renderOpts();
+  if (changed("upd", [S.update, S.version, S.effective_update_url, S.cfg.schedule.clock_format])) renderUpdate();
+  if (changed("hist", [S.history, S.cfg.schedule.clock_format])) renderHist();
+  renderLog();
+}
+function renderHeader(){
+  $("#host").textContent = S.hostname;
+  var bn = $("#banners"); bn.replaceChildren();
+  if (!S.is_root) bn.append(h("div", {class: "ban"}, "JUST RAID non è in esecuzione come root: formattazione e montaggio non funzioneranno. Riavvia con sudo."));
+  if (S.lsblk_error) bn.append(h("div", {class: "ban"}, S.lsblk_error));
+}
+function tickClock(){
+  if (!S) return;
+  var now = S.now + (performance.now() - S._t0) / 1000, d = shifted(now);
+  var t = pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()), fmt = S.cfg.schedule.clock_format;
+  var txt = fmtTime(t, fmt).replace(/^(\d\d:\d\d)/, "$1");
+  $("#clock").textContent = txt.slice(0, 5) + ":" + pad(d.getUTCSeconds()) + txt.slice(5);
+}
+function renderJob(){
+  var j = S.job, run = !!j.running;
+  $("#state").textContent = run ? "Replica in corso" : "In attesa";
+  $("#state").className = "state " + (run ? "run" : "idle");
+  $("#pill").textContent = run ? "attivo" : "inattivo";
+  $("#pill").className = "pill" + (run ? " run" : "");
+  $("#meter").className = "meter" + (run ? " run" : "");
+  var sub = "";
+  if (run) sub = j.trigger + " · unità " + j.index + "/" + j.total + (j.current ? " · " + j.current : "") + " · " + j.phase + (j.file ? " · " + j.file : "");
+  else if (S.history.length){ var l = S.history[0]; sub = "Ultimo ciclo " + fmtStamp(l.ts) + " (" + l.trigger + ") · " + (l.ok ? "tutto ok" : "con problemi"); }
+  else sub = "Nessun ciclo eseguito finora";
+  $("#substate").textContent = sub;
+  $("#st-scanned").textContent = j.scanned || 0;
+  $("#st-new").textContent = j.new || 0;
+  $("#st-updated").textContent = j.updated || 0;
+  $("#st-bytes").textContent = fmtBytes(j.bytes || 0);
+  var er = $("#st-errors"); er.textContent = j.errors || 0; er.className = j.errors ? "bad" : "";
+  $("#btn-check").disabled = run;
+  $("#btn-cancel").hidden = !run;
+  var nr = S.next_run;
+  $("#next").textContent = nr ? "Prossimo check: " + DAYS[nr.weekday] + " " + nr.date.slice(8, 10) + "/" + nr.date.slice(5, 7) + " " + fmtTime(nr.time, S.cfg.schedule.clock_format) : "Pianificazione disattivata";
+}
+function renderUnits(){
+  var P = $("#primaries"), X = $("#secondaries");
+  P.replaceChildren(); X.replaceChildren();
+  var prims = S.cfg.primaries, secs = S.cfg.secondaries;
+  if (!prims.length) P.append(h("div", {class: "empty"}, "Nessuna primaria. Aggiungi la cartella o il volume da proteggere."));
+  prims.forEach(function(p){
+    var pct = p.total ? Math.min(100, Math.round(p.used / p.total * 100)) : null;
+    P.append(h("div", {class: "card"},
+      h("div", {class: "row"},
+        h("div", null, h("span", {class: "nm"}, p.name), h("span", {class: "tag " + (p.exists ? "ok" : "bad")}, p.exists ? "online" : "assente")),
+        h("button", {class: "trash", onclick: function(){ removeUnit("/api/primary/remove", p.id, "Rimuovere la primaria '" + p.name + "' dalla configurazione? I dati non vengono toccati."); }}, "Rimuovi")),
+      h("div", {class: "pth"}, p.path),
+      h("div", {class: "ln"}, [p.source, p.fstype].filter(Boolean).join(" · ") + (p.total ? " · usato " + fmtBytes(p.used) + " di " + fmtBytes(p.total) : "")),
+      pct == null ? null : h("div", {class: "bar"}, h("i", {style: "width:" + pct + "%"}))));
+  });
+  if (!secs.length) X.append(h("div", {class: "empty"}, prims.length ? "Nessuna secondaria. Aggiungi un disco: alla prima selezione verrà formattato (con conferma)." : "Aggiungi prima una primaria."));
+  secs.forEach(function(s){
+    var prim = prims.filter(function(p){ return p.id === s.primary_id; })[0];
+    var active = S.job.running && S.job.current_id === s.id;
+    var last = s.last ? ("Ultimo: " + fmtStamp(s.last.ts) + " · " + s.last.status + " · +" + s.last.new + " nuovi, " + s.last.updated + " aggiornati, " + fmtBytes(s.last.bytes) + (s.last.errors ? ", " + s.last.errors + " errori" : "") + (s.last.message ? " · " + s.last.message : "")) : "Mai sincronizzata";
+    var space = (s.total != null && s.free != null) ? " · liberi " + fmtBytes(s.free) + " di " + fmtBytes(s.total) : (s.last && s.last.free != null ? " · liberi " + fmtBytes(s.last.free) + " di " + fmtBytes(s.last.total) + " all'ultimo ciclo" : "");
+    X.append(h("div", {class: "card" + (active ? " active" : "")},
+      h("div", {class: "row"},
+        h("div", null, h("span", {class: "nm"}, s.name), h("span", {class: "tag " + (s.connected ? "ok" : "bad")}, s.connected ? "collegata" : "scollegata"), s.mounted_at ? h("span", {class: "tag"}, "montata") : null),
+        h("button", {class: "trash", onclick: function(){ removeUnit("/api/secondary/remove", s.id, "Rimuovere la secondaria '" + s.name + "' dalla configurazione? I dati sul disco restano intatti."); }}, "Rimuovi")),
+      h("div", {class: "link"}),
+      h("div", {class: "pth"}, (prim ? prim.name : "primaria mancante") + "  ▶  " + s.name),
+      h("div", {class: "ln"}, [s.device, s.fstype, s.label, s.model].filter(Boolean).join(" · ") + (s.size ? " · " + fmtBytes(s.size) : "") + space),
+      h("div", {class: "ln"}, last)));
+  });
+}
+async function removeUnit(path, id, msg){
+  if (!confirm(msg)) return;
+  try { await api(path, {id: id}); toast("Rimossa", "ok"); } catch (e) { toast(e.message, "err"); }
+  refresh();
+}
+function renderSchedule(){
+  if (schedDirty) return;
+  if (!changed("sched", S.cfg.schedule) && schedDraft) return;
+  schedDraft = JSON.parse(JSON.stringify(S.cfg.schedule));
+  drawSchedule();
+}
+function drawSchedule(){
+  var box = $("#sched"); box.replaceChildren();
+  var d = schedDraft, p = d.time.split(":"), H = Number(p[0]), M = Number(p[1]), is12 = d.clock_format === "12";
+  var hSel = h("select", {class: "in", "aria-label": "Ora"}), mSel = h("select", {class: "in", "aria-label": "Minuti"}), apSel = h("select", {class: "in", "aria-label": "AM/PM"}, h("option", {value: "AM"}, "AM"), h("option", {value: "PM"}, "PM"));
+  var i;
+  if (is12) for (i = 1; i <= 12; i++) hSel.append(h("option", {value: String(i)}, pad(i)));
+  else for (i = 0; i < 24; i++) hSel.append(h("option", {value: String(i)}, pad(i)));
+  for (i = 0; i < 60; i++) mSel.append(h("option", {value: String(i)}, pad(i)));
+  hSel.value = String(is12 ? (H % 12 === 0 ? 12 : H % 12) : H);
+  mSel.value = String(M);
+  apSel.value = H < 12 ? "AM" : "PM";
+  function upd(){
+    var hh = Number(hSel.value), mm = Number(mSel.value);
+    if (d.clock_format === "12") hh = (hh % 12) + (apSel.value === "PM" ? 12 : 0);
+    d.time = pad(hh) + ":" + pad(mm); schedDirty = true;
+  }
+  [hSel, mSel, apSel].forEach(function(s){ s.addEventListener("change", upd); });
+  var en = h("input", {type: "checkbox", id: "s-en", checked: d.enabled, onchange: function(e){ d.enabled = e.target.checked; schedDirty = true; }});
+  var f24 = h("input", {type: "radio", name: "fmt", id: "f24", checked: !is12, onchange: function(){ d.clock_format = "24"; schedDirty = true; drawSchedule(); }});
+  var f12 = h("input", {type: "radio", name: "fmt", id: "f12", checked: is12, onchange: function(){ d.clock_format = "12"; schedDirty = true; drawSchedule(); }});
+  var chips = h("div", {class: "chips"}, DAYS.map(function(n, idx){
+    var c = h("button", {class: "chip" + (d.days.indexOf(idx) >= 0 ? " on" : ""), type: "button", "aria-pressed": d.days.indexOf(idx) >= 0 ? "true" : "false", onclick: function(){
+      var k = d.days.indexOf(idx); if (k >= 0) d.days.splice(k, 1); else d.days.push(idx);
+      d.days.sort(); schedDirty = true; drawSchedule(); }}, n);
+    return c;
+  }));
+  var err = h("div", {class: "err"});
+  var save = h("button", {class: "btn", onclick: async function(){
+    err.textContent = ""; save.disabled = true;
+    try { await api("/api/schedule", {enabled: d.enabled, time: d.time, days: d.days, clock_format: d.clock_format}); schedDirty = false; toast("Pianificazione salvata", "ok"); await refresh(); }
+    catch (e) { err.textContent = e.message; }
+    save.disabled = false; }}, "Salva pianificazione");
+  box.append(
+    h("div", {class: "fld"}, en, h("label", {for: "s-en"}, "Check automatico attivo")),
+    h("div", {class: "fld"}, h("label", null, "Formato orario"), f24, h("label", {for: "f24"}, "24 ore"), f12, h("label", {for: "f12"}, "12 ore")),
+    h("div", {class: "fld"}, h("label", null, "Orario"), h("div", {class: "time"}, hSel, h("span", null, ":"), mSel, is12 ? apSel : null)),
+    h("div", {class: "dim small"}, "Giorni della settimana"), chips, err, save);
+}
+function renderOpts(){
+  if (optsDirty) return;
+  if (!changed("opts", S.cfg.settings) && $("#opts").firstChild) return;
+  var st = S.cfg.settings, box = $("#opts"); box.replaceChildren();
+  var um = h("input", {type: "checkbox", id: "o-um", checked: st.update_modified, onchange: function(){ optsDirty = true; }});
+  var au = h("input", {type: "checkbox", id: "o-au", checked: st.auto_update, onchange: function(){ optsDirty = true; }});
+  var iv = h("input", {type: "number", class: "in", id: "o-iv", min: "1", max: "168", value: String(st.update_interval_h), oninput: function(){ optsDirty = true; }});
+  var url = h("input", {type: "text", class: "in", id: "o-url", placeholder: "vuoto = link predefinito nello script", value: st.update_url || "", spellcheck: "false", oninput: function(){ optsDirty = true; }});
+  var err = h("div", {class: "err"});
+  var save = h("button", {class: "btn cy", onclick: async function(){
+    err.textContent = ""; save.disabled = true;
+    try { await api("/api/settings", {update_modified: um.checked, auto_update: au.checked, update_interval_h: iv.value, update_url: url.value.trim()}); optsDirty = false; toast("Opzioni salvate", "ok"); await refresh(); }
+    catch (e) { err.textContent = e.message; }
+    save.disabled = false; }}, "Salva opzioni");
+  box.append(
+    h("div", {class: "fld"}, um, h("label", {for: "o-um"}, "Aggiorna anche i file modificati sulla primaria")),
+    h("div", {class: "dim small"}, "La secondaria non cancella mai nulla: i file eliminati dalla primaria restano sulla secondaria."),
+    h("div", {class: "fld"}, au, h("label", {for: "o-au"}, "Aggiornamento automatico del programma")),
+    h("div", {class: "fld"}, h("label", {for: "o-iv"}, "Controlla ogni (ore)"), iv),
+    h("div", {class: "dim small"}, "Link aggiornamento (https, file raw di GitHub)"), url, err, save);
+}
+function renderUpdate(){
+  var u = S.update, box = $("#upd"); box.replaceChildren();
+  var err = h("div", {class: "err"});
+  var chk = h("button", {class: "btn sm cy", onclick: async function(){ chk.disabled = true; try { await api("/api/update/check", {}); } catch (e) { toast(e.message, "err"); } refresh(); }}, "Cerca aggiornamenti");
+  var app = h("button", {class: "btn sm", disabled: !u.available, onclick: async function(){ if (!confirm("Installare la versione " + u.remote_version + " e riavviare JUST RAID?")) return; app.disabled = true; try { await api("/api/update/apply", {}); toast("Aggiornamento in corso", "ok"); } catch (e) { toast(e.message, "err"); } refresh(); }}, "Installa ora");
+  box.append(
+    h("div", null, "Versione installata: ", h("b", null, S.version), u.remote_version ? "  ·  remota: " + u.remote_version : ""),
+    h("div", {class: "dim small", style: "word-break:break-all"}, "Link: " + S.effective_update_url),
+    h("div", {class: u.error ? "err" : "infobox", style: "margin:8px 0"}, u.status + (u.checked ? " (" + fmtStamp(u.checked) + ")" : "")),
+    h("div", {class: "fld"}, chk, app));
+}
+function renderHist(){
+  var box = $("#hist"); box.replaceChildren();
+  if (!S.history.length){ box.append(h("div", {class: "empty"}, "Ancora nessun ciclo.")); return; }
+  S.history.slice(0, 8).forEach(function(e){
+    box.append(h("div", {class: "hist"},
+      h("div", {class: "h1"}, h("span", null, fmtStamp(e.ts) + " · " + e.trigger + " · " + e.duration + " s"), h("span", {class: "tag " + (e.ok ? "ok" : "bad")}, e.ok ? "ok" : "problemi")),
+      e.results.map(function(r){ return h("div", {class: "ln dim small"}, r.name + ": " + r.status + " · +" + r.new + " nuovi, " + r.updated + " agg., " + fmtBytes(r.bytes) + (r.errors ? ", " + r.errors + " errori" : "") + (r.message ? " · " + r.message : "")); })));
+  });
+}
+function renderLog(){
+  var box = $("#log"), near = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  box.replaceChildren();
+  S.log.forEach(function(l){
+    var d = shifted(l.t), cls = l.l === "ERROR" ? "e" : (l.l === "WARNING" ? "w" : "i");
+    box.append(h("div", null, h("span", {class: "t"}, pad(d.getUTCDate()) + "/" + pad(d.getUTCMonth() + 1) + " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + ":" + pad(d.getUTCSeconds()) + "  "), h("span", {class: cls}, l.m)));
+  });
+  if (near) box.scrollTop = box.scrollHeight;
+}
+
+/* ---------- azioni ---------- */
+async function addPrimary(){
+  var sugg = [];
+  try { sugg = (await api("/api/devices")).mounts || []; } catch (e) {}
+  var inp = h("input", {type: "text", class: "in", placeholder: "/srv/dati", spellcheck: "false", autocomplete: "off"});
+  var nm = h("input", {type: "text", class: "in", placeholder: "Nome (facoltativo)", maxlength: "40"});
+  var err = h("div", {class: "err"}), M;
+  var chips = h("div", {class: "chips"}, sugg.map(function(m){ return h("button", {class: "chip", type: "button", onclick: function(){ inp.value = m.path; }}, m.path + " · " + m.fstype); }));
+  var go = h("button", {class: "btn", onclick: async function(){
+    err.textContent = ""; go.disabled = true;
+    try { await api("/api/primary/add", {path: inp.value.trim(), name: nm.value.trim()}); M.close(); toast("Primaria aggiunta", "ok"); refresh(); return; }
+    catch (e) { err.textContent = e.message; }
+    go.disabled = false; }}, "Aggiungi primaria");
+  M = modal("Aggiungi unità primaria", h("div", {class: "mbody"},
+    h("div", {class: "infobox"}, "Cartella o punto di mount da replicare. La primaria viene solo letta: non viene mai formattata né modificata."),
+    inp, nm, sugg.length ? h("div", {class: "dim small"}, "Volumi montati sul sistema:") : null, chips, err, go));
+  inp.focus();
+}
+async function addSecondary(){
+  if (!S.cfg.primaries.length){ toast("Aggiungi prima una unità primaria", "err"); return; }
+  var devs;
+  try { devs = (await api("/api/devices")).devices; } catch (e) { toast(e.message, "err"); return; }
+  var sel = null, M;
+  var body = h("div", {class: "mbody"});
+  var pSel = h("select", {class: "in", "aria-label": "Primaria"}, S.cfg.primaries.map(function(p){ return h("option", {value: p.id}, p.name + " — " + p.path); }));
+  var err = h("div", {class: "err"});
+  var next = h("button", {class: "btn", disabled: true, onclick: async function(){
+    err.textContent = ""; next.disabled = true;
+    try { var plan = await api("/api/secondary/prepare", {device: sel.path, primary_id: pSel.value}); planView(plan); return; }
+    catch (e) { err.textContent = e.message; }
+    next.disabled = false; }}, "Avanti");
+  var rows = devs.map(function(d){
+    return h("label", {class: "drow" + (d.eligible ? "" : " off")},
+      h("input", {type: "radio", name: "dev", disabled: !d.eligible, onchange: function(){ sel = d; next.disabled = false; }}),
+      h("span", {class: "dn"}, d.path), h("span", null, fmtBytes(d.size)),
+      h("span", {class: "dim"}, [d.model, d.tran].filter(Boolean).join(" ") || "-"),
+      h("span", {class: "dim"}, [d.fstype, d.label].filter(Boolean).join(" · ") || "vuoto"),
+      d.eligible ? null : h("span", {class: "why"}, d.reason));
+  });
+  function planView(plan){
+    var typed = h("input", {type: "text", class: "in", placeholder: plan.confirm_word, autocomplete: "off", spellcheck: "false"});
+    var perr = h("div", {class: "err"});
+    var go = h("button", {class: "btn " + (plan.will_format ? "danger" : ""), disabled: plan.will_format, onclick: async function(){
+      perr.textContent = ""; go.disabled = true; typed.disabled = true;
+      go.textContent = plan.will_format ? "Formattazione in corso..." : "Registrazione...";
+      try { var r = await api("/api/secondary/confirm", {token: plan.token, typed: typed.value}); M.close(); toast(r.formatted ? "Unità formattata e aggiunta" : "Unità aggiunta", "ok"); refresh(); return; }
+      catch (e) { perr.textContent = e.message; }
+      go.textContent = plan.will_format ? "Formatta e aggiungi" : "Aggiungi"; typed.disabled = false; go.disabled = plan.will_format && typed.value.trim() !== plan.confirm_word; }}, plan.will_format ? "Formatta e aggiungi" : "Aggiungi");
+    typed.addEventListener("input", function(){ go.disabled = typed.value.trim() !== plan.confirm_word; });
+    var back = h("button", {class: "btn ghost", onclick: function(){ body.replaceChildren(step1); }}, "Indietro");
+    var info = plan.will_format
+      ? h("div", {class: "warnbox"}, h("b", null, "Attenzione: " + plan.device + " verrà FORMATTATO in " + plan.target_fs + "."), h("div", null, "Tutti i dati presenti (" + fmtBytes(plan.size) + (plan.model ? ", " + plan.model : "") + ") andranno persi. Sarà la primaria '" + plan.primary.name + "' a essere replicata qui."))
+      : h("div", {class: "infobox"}, plan.device + " è già un'unità JUST RAID (" + plan.target_fs + ", etichetta " + plan.current_label + "): verrà solo registrata, senza formattare.");
+    body.replaceChildren();
+    add(body, [info,
+      plan.warnings.map(function(w){ return h("div", {class: "warnbox"}, w); }),
+      plan.will_format ? h("div", {class: "dim small"}, "Per confermare scrivi esattamente: " + plan.confirm_word) : null,
+      plan.will_format ? typed : null, perr, h("div", {class: "fld"}, back, go)]);
+  }
+  var step1 = h("div", {style: "display:flex;flex-direction:column;gap:8px"},
+    h("div", {class: "infobox"}, "Scegli la partizione o il disco vuoto da usare. Alla prima selezione verrà formattato con lo stesso filesystem della primaria (con conferma)."),
+    h("div", {class: "dim small"}, "Replica della primaria:"), pSel, rows.length ? rows : h("div", {class: "empty"}, "Nessun dispositivo rilevato."), err, next);
+  body.append(step1);
+  M = modal("Aggiungi unità secondaria", body);
+}
+async function refresh(){
+  try {
+    S = await api("/api/state"); S._t0 = performance.now();
+    render(); tickClock();
+  } catch (e) {
+    $("#pill").textContent = "connessione persa"; $("#pill").className = "pill";
+  }
+}
+async function loop(){
+  await refresh();
+  setTimeout(loop, S && S.job && S.job.running ? 1500 : 4000);
+}
+$("#btn-check").addEventListener("click", async function(){
+  try { await api("/api/check", {}); toast("Check avviato", "ok"); } catch (e) { toast(e.message, "err"); }
+  refresh();
+});
+$("#btn-cancel").addEventListener("click", async function(){
+  try { await api("/api/cancel", {}); toast("Annullamento richiesto", "ok"); } catch (e) { toast(e.message, "err"); }
+  refresh();
+});
+$("#btn-addp").addEventListener("click", addPrimary);
+$("#btn-adds").addEventListener("click", addSecondary);
+setInterval(tickClock, 1000);
+loop();
+</script>
+</body>
+</html>
+"""
+
+
+SETUP_PAGE = r"""<!doctype html>
+<html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JUST//RAID - prima configurazione</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;color:#d9e6ff;
+  font:14px/1.45 ui-monospace,"Cascadia Mono","DejaVu Sans Mono",Consolas,monospace;
+  background:radial-gradient(800px 500px at 90% -10%,rgba(255,42,109,.16),transparent 60%),
+  radial-gradient(800px 500px at -10% 10%,rgba(0,240,255,.12),transparent 60%),#07060d}
+.box{width:min(460px,100%);background:#0e0c1c;border:1px solid #2b2650;border-left:3px solid #fcee0a;padding:22px 22px 24px;
+  clip-path:polygon(0 0,calc(100% - 16px) 0,100% 16px,100% 100%,16px 100%,0 calc(100% - 16px))}
+h1{margin:0 0 4px;font:700 34px/1 "Bahnschrift","Arial Narrow","Liberation Sans Narrow",Impact,sans-serif;letter-spacing:.08em}
+h1 .a{color:#fcee0a}h1 .s{color:#ff2a6d}h1 .b{color:#00f0ff}
+p{color:#7f88ab;margin:6px 0 14px}
+label{display:block;margin:10px 0 2px;color:#7f88ab;font-size:12px}
+input{width:100%;padding:9px 10px;background:#080716;color:#d9e6ff;border:1px solid #2b2650;font:14px ui-monospace,monospace;border-radius:0}
+input:focus{outline:2px solid #00f0ff;outline-offset:1px}
+button{margin-top:16px;width:100%;border:0;cursor:pointer;padding:12px;background:#fcee0a;color:#000;font:700 17px "Bahnschrift","Arial Narrow",sans-serif;letter-spacing:.06em;
+  clip-path:polygon(0 0,calc(100% - 10px) 0,100% 10px,100% 100%,10px 100%,0 calc(100% - 10px))}
+button:disabled{opacity:.4;cursor:wait}
+.err{color:#ff2a6d;min-height:20px;margin-top:10px;word-break:break-word}
+.ok{color:#05ffa1}
+</style></head><body>
+<div class="box">
+<h1><span class="a">JUST</span><span class="s">//</span><span class="b">RAID</span></h1>
+<p>Prima configurazione: scegli nome utente e password per entrare nell'interfaccia. Verranno richieste a ogni accesso.</p>
+<label for="u">Nome utente (3-32 caratteri: lettere, numeri, . _ -)</label><input id="u" autocomplete="username" spellcheck="false">
+<label for="p1">Password (minimo 8 caratteri)</label><input id="p1" type="password" autocomplete="new-password">
+<label for="p2">Ripeti la password</label><input id="p2" type="password" autocomplete="new-password">
+<div class="err" id="err"></div>
+<button id="go">Salva e continua</button>
+</div>
+<script>
+"use strict";
+var go = document.getElementById("go"), err = document.getElementById("err");
+async function save(){
+  err.className = "err"; err.textContent = "";
+  var u = document.getElementById("u").value.trim(), p1 = document.getElementById("p1").value, p2 = document.getElementById("p2").value;
+  if (p1 !== p2){ err.textContent = "Le password non coincidono"; return; }
+  go.disabled = true;
+  try {
+    var r = await fetch("/api/setup", {method: "POST", headers: {"Content-Type": "application/json", "X-JustRaid": "1"}, body: JSON.stringify({username: u, password: p1})});
+    var j = await r.json();
+    if (!r.ok || j.ok === false) throw new Error(j.error || ("Errore " + r.status));
+    err.className = "err ok"; err.textContent = "Salvato. Ora accedi con le credenziali scelte...";
+    setTimeout(function(){ location.href = "/"; }, 900);
+    return;
+  } catch (e) { err.textContent = e.message; }
+  go.disabled = false;
+}
+go.addEventListener("click", save);
+document.addEventListener("keydown", function(e){ if (e.key === "Enter" && !go.disabled) save(); });
+</script></body></html>
+"""
+
+
+# ----------------------------------------------------------------------------
+# Avvio
+# ----------------------------------------------------------------------------
+
+def main():
+    global DATA_DIR, STORE, MEM
+    ap = argparse.ArgumentParser(description="JUST RAID - replica primaria -> secondarie con interfaccia web")
+    ap.add_argument("--host", default="0.0.0.0", help="indirizzo di ascolto (default 0.0.0.0)")
+    ap.add_argument("--port", type=int, default=8480, help="porta (default 8480)")
+    ap.add_argument("--data-dir", default=None, help="cartella dati (default /var/lib/justraid come root)")
+    ap.add_argument("--reset-credentials", "--reset-password", dest="reset_credentials", action="store_true",
+                    help="scegli di nuovo nome utente e password (da terminale) ed esci")
+    ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
+    args = ap.parse_args()
+
+    if args.selftest:
+        print("JUSTRAID-SELFTEST-OK " + VERSION)
+        return 0
+
+    default_dir = "/var/lib/justraid" if IS_ROOT else os.path.join(os.path.expanduser("~"), ".justraid")
+    DATA_DIR = os.path.realpath(args.data_dir or default_dir)
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+
+    log.setLevel(logging.INFO)
+    fh = logging.handlers.RotatingFileHandler(os.path.join(DATA_DIR, "justraid.log"),
+                                              maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log.addHandler(fh)
+    MEM = MemHandler()
+    log.addHandler(MEM)
+
+    cfg_path = os.path.join(DATA_DIR, "config.json")
+    existed = os.path.exists(cfg_path)
+    STORE = Store(cfg_path)
+    startup_config_check(existed, cfg_path)
+
+    if args.reset_credentials:
+        if not sys.stdin.isatty():
+            print("Per cambiare utente e password serve un terminale interattivo.")
+            return 1
+        prompt_credentials()
+        print("Credenziali aggiornate. Se JUST RAID e' gia' in esecuzione, riavvialo.")
+        return 0
+    if not STORE.get("auth"):
+        if sys.stdin.isatty():
+            prompt_credentials()
+        else:
+            print("Prima configurazione: apri l'interfaccia dal browser per scegliere nome utente e password.")
+
+    if not IS_ROOT:
+        print("ATTENZIONE: non sei root. Formattazione e montaggio delle secondarie non funzioneranno (usa sudo).")
+
+    L("info", "JUST RAID %s avviato (dati in %s)" % (VERSION, DATA_DIR))
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=updater_loop, daemon=True).start()
+
+    try:
+        httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as e:
+        print("Impossibile aprire %s:%d - %s" % (args.host, args.port, e.strerror or e))
+        return 1
+    print("Interfaccia: http://%s:%d" % (socket.gethostname(), args.port))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nArresto.")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
