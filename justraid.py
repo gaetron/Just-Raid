@@ -47,14 +47,13 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 # >>> LINK DI AGGIORNAMENTO <<<
-# Per ora e' un link DUMMY (contiene la parola DUMMY, quindi viene ignorato).
-# Quando hai il repository GitHub, sostituiscilo con il link "raw" del file, es.:
-#   https://raw.githubusercontent.com/TUOUTENTE/TUOREPO/main/justraid.py
-# Si puo' anche impostare dall'interfaccia web (pannello Opzioni).
-UPDATE_URL = "https://raw.githubusercontent.com/DUMMY-USER/DUMMY-REPO/main/justraid.py"
+# Link "raw" del file nel repository GitHub (il link normale /blob/ non va bene:
+# deve essere raw.githubusercontent.com). Si puo' cambiare anche dall'interfaccia web
+# (pannello Opzioni). Un link che contiene la parola DUMMY viene ignorato.
+UPDATE_URL = "https://raw.githubusercontent.com/gaetron/Just-Raid/main/justraid.py"
 
 IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 MOUNT_BASE = "/mnt/justraid"
