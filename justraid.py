@@ -14,11 +14,18 @@ Avvio (servono i permessi di root per formattare e montare):
     sudo python3 justraid.py
     sudo python3 justraid.py --port 8480 --host 0.0.0.0
     sudo python3 justraid.py --reset-credentials
+    sudo python3 justraid.py --install-service   (sempre acceso, parte da solo all'accensione)
+    sudo python3 justraid.py --uninstall-service
 
 Al primo avvio chiede di scegliere nome utente e password (da terminale; se non c'e'
 un terminale, dal browser). Tutto e' salvato in config.json nella cartella dati
 (/var/lib/justraid come root): credenziali (password solo come hash), unita' primarie e
 secondarie, orario di check, opzioni, storico e versione del programma.
+
+Dal terminale, al primo avvio, propone di installarsi come servizio di sistema (systemd):
+resta acceso anche con il terminale chiuso, riparte da solo quando il server si riaccende
+(per esempio dopo un blackout) e, se il check pianificato e' stato saltato perche' il
+server era spento, lo esegue appena possibile.
 """
 
 import argparse
@@ -47,12 +54,12 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.0.1"
+VERSION = "1.2.0"
 
 # >>> LINK DI AGGIORNAMENTO <<<
 # Link "raw" del file nel repository GitHub (il link normale /blob/ non va bene:
-# deve essere raw.githubusercontent.com). Si puo' cambiare anche dall'interfaccia web
-# (pannello Opzioni). Un link che contiene la parola DUMMY viene ignorato.
+# deve essere raw.githubusercontent.com).
+# Un link che contiene la parola DUMMY viene ignorato.
 UPDATE_URL = "https://raw.githubusercontent.com/gaetron/Just-Raid/main/justraid.py"
 
 IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
@@ -60,7 +67,7 @@ MOUNT_BASE = "/mnt/justraid"
 CHUNK = 4 * 1024 * 1024
 TMP_SUFFIX = ".justraid-tmp"
 EXCLUDE_NAMES = {"lost+found", "$RECYCLE.BIN", "System Volume Information"}
-FORBIDDEN_PRIMARY = ["/", "/proc", "/sys", "/dev", "/run", "/boot", MOUNT_BASE]
+FORBIDDEN_PRIMARY = ["/proc", "/sys", "/dev", "/run", "/boot", MOUNT_BASE]
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 LABEL_RE = re.compile(r"^JUSTRAID\d+$")
 BLOCKED_FS = {"swap", "linux_raid_member", "LVM2_member", "crypto_LUKS", "zfs_member",
@@ -176,6 +183,9 @@ def default_config():
         "schema": 1,
         "app_version": None,
         "auth": None,
+        "auto_primary_done": False,
+        "service": {"declined": False},
+        "last_scheduled_run": None,
         "counters": {"p": 0, "s": 0},
         "primaries": [],
         "secondaries": [],
@@ -321,10 +331,103 @@ def startup_config_check(existed, path):
                 rec["username"] = "admin"
                 x["auth"] = rec
             x.pop("password", None)
+            x.pop("network", None)
             x["app_version"] = VERSION
         STORE.update(fn)
         L("info", "Configurazione portata dalla versione %s alla %s (backup: %s)" % (
             old if d.get("app_version") else "precedente (senza numero)", VERSION, bak))
+
+
+# ----------------------------------------------------------------------------
+# Servizio di sistema: sempre acceso, riparte da solo all'accensione (blackout)
+# ----------------------------------------------------------------------------
+
+SERVICE_NAME = "justraid"
+SERVICE_PATH = "/etc/systemd/system/justraid.service"
+
+
+def guess_ip():
+    try:
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.connect(("10.255.255.255", 1))     # nessun pacchetto inviato: serve solo a scegliere l'interfaccia
+        ip = sk.getsockname()[0]
+        sk.close()
+        return ip
+    except OSError:
+        return socket.gethostname()
+
+
+def _sd_quote(x):
+    x = x.replace("%", "%%")
+    if re.fullmatch(r"[A-Za-z0-9_./:=@%+,-]+", x):
+        return x
+    return '"' + x.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def service_unit(host, port, data_dir):
+    script = os.path.abspath(__file__)
+    cmd = " ".join(_sd_quote(x) for x in [sys.executable, script, "--host", host, "--port", str(port),
+                                           "--data-dir", data_dir])
+    return ("[Unit]\n"
+            "Description=JUST RAID - replica primaria/secondarie\n"
+            "After=network-online.target local-fs.target\n"
+            "Wants=network-online.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "ExecStart=%s\n"
+            "Restart=always\n"
+            "RestartSec=5\n"
+            "Environment=PYTHONUNBUFFERED=1\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n") % cmd
+
+
+def service_active():
+    rc, out, _ = run(["systemctl", "is-active", SERVICE_NAME], timeout=15)
+    return out.strip() == "active"
+
+
+def install_service(host, port, data_dir):
+    if not IS_ROOT:
+        raise UserError("Servono i permessi di root: avvia con sudo")
+    if not shutil.which("systemctl") or not os.path.isdir("/run/systemd/system"):
+        raise UserError("systemd non e' disponibile su questo sistema")
+    with open(SERVICE_PATH, "w", encoding="utf-8") as f:
+        f.write(service_unit(host, port, data_dir))
+    os.chmod(SERVICE_PATH, 0o644)
+    for cmd in (["systemctl", "daemon-reload"], ["systemctl", "enable", SERVICE_NAME]):
+        rc, out, err = run(cmd, timeout=60)
+        if rc != 0:
+            raise UserError("%s non riuscito: %s" % (" ".join(cmd), safe(err or out).strip()))
+    verb = "restart" if service_active() else "start"
+    rc, out, err = run(["systemctl", verb, SERVICE_NAME], timeout=60)
+    if rc != 0:
+        raise UserError("systemctl %s non riuscito: %s" % (verb, safe(err or out).strip()))
+    for _ in range(10):
+        time.sleep(1)
+        if service_active():
+            return
+    raise UserError("Il servizio e' stato installato ma non risulta attivo: guarda 'journalctl -u %s -n 30'"
+                    % SERVICE_NAME)
+
+
+def uninstall_service():
+    if not IS_ROOT:
+        raise UserError("Servono i permessi di root: avvia con sudo")
+    if not os.path.exists(SERVICE_PATH):
+        raise UserError("Il servizio non e' installato")
+    run(["systemctl", "disable", "--now", SERVICE_NAME], timeout=60)
+    try:
+        os.remove(SERVICE_PATH)
+    except OSError as e:
+        raise UserError("Impossibile rimuovere %s: %s" % (SERVICE_PATH, e.strerror or e))
+    run(["systemctl", "daemon-reload"], timeout=60)
+
+
+def service_state():
+    return {"installed": os.path.exists(SERVICE_PATH), "systemd": bool(os.environ.get("INVOCATION_ID"))}
 
 
 # ----------------------------------------------------------------------------
@@ -523,6 +626,64 @@ def enrich_candidate(cfg, c):
     return c
 
 
+def _covers(a, b):
+    """True se b sta dentro a ed e' sullo stesso volume (un mount interno non conta)."""
+    if not (b == a or b.startswith(a.rstrip("/") + "/")):
+        return False
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return True
+
+
+def list_volumes(cfg, nodes):
+    """Scansione delle unita': volumi montati (utilizzabili come primarie) e non montati."""
+    skip_prefix = ("/boot", "/snap", "/var/snap", "/run", "/sys", "/proc", "/dev", MOUNT_BASE)
+    prim_real = [os.path.realpath(p["path"]) for p in cfg["primaries"] if os.path.isdir(p["path"])]
+    seen = set()
+    out = []
+    for path in sorted(nodes):
+        n = nodes[path]
+        if not n["fstype"] or n["fstype"] in BLOCKED_FS:
+            continue
+        top = sorted(n["tops"])[0] if n["tops"] else path
+        base = {"source": path, "fstype": n["fstype"], "label": n["label"], "size": n["size"],
+                "model": (nodes.get(top) or {}).get("model", ""), "tran": (nodes.get(top) or {}).get("tran", "")}
+        mps = [m for m in n["mountpoints"] if m.startswith("/")]
+        if not mps:
+            if n["type"] in ("part", "disk", "lvm", "crypt"):
+                out.append(dict(base, mount="", is_os=False, used=None, total=None, eligible=False,
+                                reason="non montata: montala per usarla come primaria"))
+            continue
+        for m in mps:
+            if m in seen:
+                continue
+            if m != "/" and any(m == p or m.startswith(p + "/") for p in skip_prefix):
+                continue
+            seen.add(m)
+            real = os.path.realpath(m)
+            reason = ""
+            if any(_covers(r, real) or _covers(real, r) for r in prim_real):
+                reason = "gia' configurata come primaria"
+            used = total = None
+            try:
+                du = shutil.disk_usage(m)
+                used, total = du.used, du.total
+            except OSError:
+                pass
+            out.append(dict(base, mount=m, is_os=(m == "/"), used=used, total=total,
+                            eligible=not reason, reason=reason))
+    out.sort(key=lambda v: (not v["is_os"], v["mount"] == "", v["mount"] or v["source"]))
+    return out
+
+
+def abs_excludes(src_root):
+    """Se la primaria e' la radice del sistema, esclude pseudo-filesystem e swap."""
+    if src_root == "/":
+        return {"/proc", "/sys", "/dev", "/run", "/tmp", "/swap.img", "/swapfile", "/lost+found", MOUNT_BASE}
+    return set()
+
+
 def list_mounts(nodes):
     res = []
     skip_prefix = ("/boot", "/snap", "/var/snap", "/run", "/sys", "/proc", "/dev", MOUNT_BASE)
@@ -701,6 +862,7 @@ def copy_file(src, dst, src_st, ctl, st):
 
 def sync_tree(src_root, dst_root, update_modified, ctl, st):
     src_root = os.path.realpath(src_root)
+    excl = abs_excludes(src_root)
     if os.stat(src_root).st_dev == os.stat(dst_root).st_dev:
         raise UserError("La secondaria e' sullo stesso volume della primaria: operazione bloccata")
     logged = {"copy": 0, "err": 0}
@@ -758,7 +920,7 @@ def sync_tree(src_root, dst_root, update_modified, ctl, st):
         keep = []
         for d in dirnames:
             full = os.path.join(dirpath, d)
-            if excluded_name(d):
+            if excluded_name(d) or full in excl:
                 continue
             if os.path.islink(full):
                 do_symlink(full, os.path.join(ddir, d))
@@ -771,9 +933,9 @@ def sync_tree(src_root, dst_root, update_modified, ctl, st):
 
         for f in filenames:
             ctl.check()
-            if excluded_name(f) or f.endswith(TMP_SUFFIX):
-                continue
             full = os.path.join(dirpath, f)
+            if excluded_name(f) or f.endswith(TMP_SUFFIX) or full in excl:
+                continue
             dst = os.path.join(ddir, f)
             relf = os.path.join(rel, f) if rel else f
             st["scanned"] += 1
@@ -954,23 +1116,55 @@ def next_run(sch, now=None):
     return None
 
 
+def last_due(sch, now):
+    """Ultimo orario pianificato gia' trascorso (entro gli ultimi 8 giorni)."""
+    hh, mm = [int(x) for x in sch["time"].split(":")]
+    for back in range(0, 9):
+        day = (now - dt.timedelta(days=back)).date()
+        cand = dt.datetime.combine(day, dt.time(hh, mm))
+        if cand <= now and cand.weekday() in sch["days"]:
+            return cand
+    return None
+
+
+def due_action(sch, now, last_run, uptime):
+    """Decide se avviare un ciclo: 'pianificato' all'ora giusta, oppure recupero se saltato."""
+    if not sch.get("enabled") or not sch.get("days"):
+        return None
+    if now.weekday() in sch["days"] and now.strftime("%H:%M") == sch["time"]:
+        return "pianificato"
+    if uptime >= 120 and last_run is not None:      # attende 2 minuti dopo l'avvio (dischi e rete pronti)
+        due = last_due(sch, now)
+        if due is not None and last_run < due.timestamp():
+            return "recupero dopo spegnimento"
+    return None
+
+
+def mark_scheduled(ts=None):
+    STORE.update(lambda d: d.__setitem__("last_scheduled_run", ts if ts is not None else time.time()))
+
+
 def scheduler_loop():
     last_key = None
+    started = time.time()
     while True:
         time.sleep(10)
         try:
             sch = STORE.get("schedule")
-            if not sch["enabled"]:
-                continue
             now = dt.datetime.now()
-            if now.weekday() in sch["days"] and now.strftime("%H:%M") == sch["time"]:
+            action = due_action(sch, now, STORE.get("last_scheduled_run"), time.time() - started)
+            if action is None:
+                continue
+            if action == "pianificato":
                 key = now.strftime("%Y-%m-%d %H:%M")
-                if key != last_key:
-                    last_key = key
-                    if start_job("pianificato"):
-                        L("info", "Check pianificato partito")
-                    else:
-                        L("warning", "Check pianificato saltato: un ciclo e' gia' in corso")
+                if key == last_key:
+                    continue
+                last_key = key
+            if start_job(action):
+                mark_scheduled()
+                L("info", "Check %s partito" % action)
+            elif action == "pianificato":
+                L("warning", "Check pianificato rimandato: un ciclo e' gia' in corso")
         except Exception as e:
             L("error", "Errore nello scheduler: %s" % e)
 
@@ -985,10 +1179,7 @@ UPD_LOCK = threading.Lock()
 
 
 def effective_update_url():
-    u = (STORE.get("settings").get("update_url") or "").strip()
-    if not u or "DUMMY" in u.upper():
-        u = UPDATE_URL
-    return u
+    return UPDATE_URL
 
 
 def is_dummy_url(u):
@@ -1163,6 +1354,7 @@ def build_state():
         "next_run": ({"date": nr.strftime("%Y-%m-%d"), "time": nr.strftime("%H:%M"), "weekday": nr.weekday()}
                      if nr else None),
         "job": job_snapshot(),
+        "service": service_state(),
         "update": dict(UPD),
         "history": cfg["history"][:15],
         "log": list(MEM.buf)[-150:],
@@ -1172,7 +1364,7 @@ def build_state():
 def api_devices(_b=None):
     cfg = STORE.snapshot()
     nodes = get_nodes(0)
-    return {"devices": list_candidates(cfg, nodes), "mounts": list_mounts(nodes)}
+    return {"devices": list_candidates(cfg, nodes), "volumes": list_volumes(cfg, nodes)}
 
 
 def validate_primary_path(path):
@@ -1183,7 +1375,7 @@ def validate_primary_path(path):
     if not os.path.isdir(real):
         raise UserError("La cartella non esiste: " + path)
     for bad in FORBIDDEN_PRIMARY:
-        if real == bad or (bad != "/" and real.startswith(bad + "/")):
+        if real == bad or real.startswith(bad + "/"):
             raise UserError("Percorso non consentito come primaria: " + path)
     if DATA_DIR and (real == DATA_DIR or real.startswith(DATA_DIR + "/")):
         raise UserError("Non puoi usare la cartella dati di JUST RAID come primaria")
@@ -1194,11 +1386,12 @@ def validate_primary_path(path):
 
 def api_primary_add(b):
     path, real = validate_primary_path(str(b.get("path", "")).strip())
-    name = str(b.get("name", "")).strip()[:40] or os.path.basename(real.rstrip("/")) or real
+    name = (str(b.get("name", "")).strip()[:40]
+            or ("Sistema (SO)" if real == "/" else os.path.basename(real.rstrip("/")) or real))
     cfg = STORE.snapshot()
     for p in cfg["primaries"]:
         other = os.path.realpath(p["path"])
-        if other == real or real.startswith(other + "/") or other.startswith(real + "/"):
+        if _covers(other, real) or _covers(real, other):
             raise UserError("Percorso gia' coperto dalla primaria '%s' (%s)" % (p["name"], p["path"]))
     holder = {}
 
@@ -1210,6 +1403,25 @@ def api_primary_add(b):
     STORE.update(fn)
     L("info", "Primaria aggiunta: %s (%s)" % (name, path))
     return {"primary": holder["p"]}
+
+
+def ensure_default_primary():
+    """Al primo avvio il volume del sistema operativo diventa la primaria predefinita."""
+    d = STORE.snapshot()
+    if d["primaries"] or d.get("auto_primary_done"):
+        return
+    try:
+        get_nodes(0)
+    except UserError:
+        return          # senza lsblk non scelgo nulla: riprovo al prossimo avvio
+
+    def fn(x):
+        x["counters"]["p"] += 1
+        x["primaries"].append({"id": "p%d" % x["counters"]["p"], "name": "Sistema (SO)", "path": "/",
+                               "added": time.time(), "default_os": True})
+        x["auto_primary_done"] = True
+    STORE.update(fn)
+    L("info", "Primaria predefinita: volume del sistema operativo (/)")
 
 
 def api_primary_remove(b):
@@ -1384,22 +1596,22 @@ def api_schedule(b):
         raise UserError("Seleziona almeno un giorno")
     if fmt not in ("12", "24"):
         fmt = "24"
-    STORE.update(lambda d: d["schedule"].update({"enabled": enabled, "time": t, "days": days, "clock_format": fmt}))
+    def fn(d):
+        d["schedule"].update({"enabled": enabled, "time": t, "days": days, "clock_format": fmt})
+        d["last_scheduled_run"] = time.time()       # un nuovo orario non deve far partire un "recupero"
+    STORE.update(fn)
     L("info", "Pianificazione salvata: %s alle %s" % ("attiva" if enabled else "disattivata", t))
     return {}
 
 
 def api_settings(b):
-    url = str(b.get("update_url", "")).strip()
-    if url and not url.lower().startswith("https://"):
-        raise UserError("Il link di aggiornamento deve iniziare con https://")
     try:
         interval = int(b.get("update_interval_h", 6))
     except (TypeError, ValueError):
         raise UserError("Intervallo non valido")
     if interval < 1 or interval > 168:
         raise UserError("L'intervallo deve essere tra 1 e 168 ore")
-    st = {"update_url": url, "auto_update": bool(b.get("auto_update")),
+    st = {"auto_update": bool(b.get("auto_update")),
           "update_interval_h": interval, "update_modified": bool(b.get("update_modified"))}
     STORE.update(lambda d: d["settings"].update(st))
     L("info", "Opzioni salvate")
@@ -1749,6 +1961,7 @@ header.top{display:flex;align-items:center;justify-content:space-between;gap:16p
   <div class="col">
     <section class="panel"><h2>Pianificazione</h2><div id="sched"></div></section>
     <section class="panel"><h2>Opzioni</h2><div id="opts"></div></section>
+    <section class="panel"><h2>Avvio automatico</h2><div id="svc"></div></section>
     <section class="panel"><h2>Aggiornamenti</h2><div id="upd"></div></section>
     <section class="panel"><h2>Ultimi cicli</h2><div id="hist"></div></section>
   </div>
@@ -1832,6 +2045,7 @@ function render(){
   renderHeader(); renderJob();
   if (changed("units", [S.cfg.primaries, S.cfg.secondaries, S.job.running, S.job.current_id, S.cfg.schedule.clock_format])) renderUnits();
   renderSchedule(); renderOpts();
+  if (changed("svc", S.service)) renderService();
   if (changed("upd", [S.update, S.version, S.effective_update_url, S.cfg.schedule.clock_format])) renderUpdate();
   if (changed("hist", [S.history, S.cfg.schedule.clock_format])) renderHist();
   renderLog();
@@ -1880,7 +2094,7 @@ function renderUnits(){
     var pct = p.total ? Math.min(100, Math.round(p.used / p.total * 100)) : null;
     P.append(h("div", {class: "card"},
       h("div", {class: "row"},
-        h("div", null, h("span", {class: "nm"}, p.name), h("span", {class: "tag " + (p.exists ? "ok" : "bad")}, p.exists ? "online" : "assente")),
+        h("div", null, h("span", {class: "nm"}, p.name), h("span", {class: "tag " + (p.exists ? "ok" : "bad")}, p.exists ? "online" : "assente"), p.path === "/" ? h("span", {class: "tag"}, "sistema operativo") : null),
         h("button", {class: "trash", onclick: function(){ removeUnit("/api/primary/remove", p.id, "Rimuovere la primaria '" + p.name + "' dalla configurazione? I dati non vengono toccati."); }}, "Rimuovi")),
       h("div", {class: "pth"}, p.path),
       h("div", {class: "ln"}, [p.source, p.fstype].filter(Boolean).join(" · ") + (p.total ? " · usato " + fmtBytes(p.used) + " di " + fmtBytes(p.total) : "")),
@@ -1958,19 +2172,32 @@ function renderOpts(){
   var um = h("input", {type: "checkbox", id: "o-um", checked: st.update_modified, onchange: function(){ optsDirty = true; }});
   var au = h("input", {type: "checkbox", id: "o-au", checked: st.auto_update, onchange: function(){ optsDirty = true; }});
   var iv = h("input", {type: "number", class: "in", id: "o-iv", min: "1", max: "168", value: String(st.update_interval_h), oninput: function(){ optsDirty = true; }});
-  var url = h("input", {type: "text", class: "in", id: "o-url", placeholder: "vuoto = link predefinito nello script", value: st.update_url || "", spellcheck: "false", oninput: function(){ optsDirty = true; }});
   var err = h("div", {class: "err"});
   var save = h("button", {class: "btn cy", onclick: async function(){
     err.textContent = ""; save.disabled = true;
-    try { await api("/api/settings", {update_modified: um.checked, auto_update: au.checked, update_interval_h: iv.value, update_url: url.value.trim()}); optsDirty = false; toast("Opzioni salvate", "ok"); await refresh(); }
+    try { await api("/api/settings", {update_modified: um.checked, auto_update: au.checked, update_interval_h: iv.value}); optsDirty = false; toast("Opzioni salvate", "ok"); await refresh(); }
     catch (e) { err.textContent = e.message; }
     save.disabled = false; }}, "Salva opzioni");
   box.append(
     h("div", {class: "fld"}, um, h("label", {for: "o-um"}, "Aggiorna anche i file modificati sulla primaria")),
-    h("div", {class: "dim small"}, "La secondaria non cancella mai nulla: i file eliminati dalla primaria restano sulla secondaria."),
+    h("div", {class: "dim small"}, "Se attivo, un file modificato sulla primaria viene riscritto anche sulla secondaria; se disattivo vengono copiati solo i file nuovi. In nessun caso viene cancellato qualcosa dalla secondaria: i file eliminati dalla primaria restano sulla secondaria."),
     h("div", {class: "fld"}, au, h("label", {for: "o-au"}, "Aggiornamento automatico del programma")),
     h("div", {class: "fld"}, h("label", {for: "o-iv"}, "Controlla ogni (ore)"), iv),
-    h("div", {class: "dim small"}, "Link aggiornamento (https, file raw di GitHub)"), url, err, save);
+    err, save);
+}
+function renderService(){
+  var v = S.service, box = $("#svc"); box.replaceChildren();
+  if (v.systemd && v.installed){
+    box.append(
+      h("div", null, h("span", {class: "tag ok"}, "servizio attivo")),
+      h("div", {class: "dim small", style: "margin-top:8px"}, "Resta acceso anche con il terminale chiuso, riparte da solo quando il server si riaccende (anche dopo un blackout) e si riavvia se si ferma. Se il check pianificato è stato saltato perché il server era spento, viene eseguito appena possibile."));
+    return;
+  }
+  box.append(
+    h("div", null, h("span", {class: "tag bad"}, v.installed ? "installato ma non in uso" : "non installato")),
+    h("div", {class: "warnbox", style: "margin-top:8px"}, "In questo modo JUST RAID si ferma se chiudi il terminale e non riparte dopo un blackout."),
+    h("div", {class: "dim small", style: "margin-top:8px"}, "Per renderlo sempre acceso, dal terminale del server:"),
+    h("div", {class: "pth"}, "sudo python3 justraid.py --install-service"));
 }
 function renderUpdate(){
   var u = S.update, box = $("#upd"); box.replaceChildren();
@@ -2004,21 +2231,39 @@ function renderLog(){
 
 /* ---------- azioni ---------- */
 async function addPrimary(){
-  var sugg = [];
-  try { sugg = (await api("/api/devices")).mounts || []; } catch (e) {}
-  var inp = h("input", {type: "text", class: "in", placeholder: "/srv/dati", spellcheck: "false", autocomplete: "off"});
+  var vols = [];
+  try { vols = (await api("/api/devices")).volumes || []; } catch (e) { toast(e.message, "err"); }
+  var def = null;
+  vols.forEach(function(v){ if (v.is_os && v.eligible && !def) def = v; });
+  var sel = def, custom = !def;
+  var inp = h("input", {type: "text", class: "in", placeholder: "/srv/dati", spellcheck: "false", autocomplete: "off", disabled: !custom});
   var nm = h("input", {type: "text", class: "in", placeholder: "Nome (facoltativo)", maxlength: "40"});
   var err = h("div", {class: "err"}), M;
-  var chips = h("div", {class: "chips"}, sugg.map(function(m){ return h("button", {class: "chip", type: "button", onclick: function(){ inp.value = m.path; }}, m.path + " · " + m.fstype); }));
+  var rows = vols.map(function(v){
+    var use = v.total ? " · usato " + fmtBytes(v.used) + " di " + fmtBytes(v.total) : "";
+    return h("label", {class: "drow" + (v.eligible ? "" : " off")},
+      h("input", {type: "radio", name: "vol", disabled: !v.eligible, checked: v === def, onchange: function(){ sel = v; custom = false; inp.disabled = true; }}),
+      h("span", {class: "dn"}, v.mount || v.source, v.is_os ? h("span", {class: "tag ok"}, "sistema operativo") : null),
+      h("span", null, fmtBytes(v.size)),
+      h("span", {class: "dim"}, [v.source, v.model].filter(Boolean).join(" · ")),
+      h("span", {class: "dim"}, [v.fstype, v.label].filter(Boolean).join(" · ") + use),
+      v.eligible ? null : h("span", {class: "why"}, v.reason));
+  });
+  var customRow = h("label", {class: "drow", style: "grid-template-columns:24px 1fr"},
+    h("input", {type: "radio", name: "vol", checked: custom, onchange: function(){ custom = true; sel = null; inp.disabled = false; inp.focus(); }}),
+    h("span", null, h("span", {class: "dn"}, "Cartella personalizzata"), h("span", {class: "dim"}, "  scegli tu il percorso")));
   var go = h("button", {class: "btn", onclick: async function(){
-    err.textContent = ""; go.disabled = true;
-    try { await api("/api/primary/add", {path: inp.value.trim(), name: nm.value.trim()}); M.close(); toast("Primaria aggiunta", "ok"); refresh(); return; }
+    err.textContent = "";
+    var path = custom ? inp.value.trim() : (sel ? sel.mount : "");
+    if (!path){ err.textContent = custom ? "Inserisci il percorso della cartella" : "Seleziona un'unità o una cartella"; return; }
+    go.disabled = true;
+    try { await api("/api/primary/add", {path: path, name: nm.value.trim()}); M.close(); toast("Primaria aggiunta", "ok"); refresh(); return; }
     catch (e) { err.textContent = e.message; }
     go.disabled = false; }}, "Aggiungi primaria");
   M = modal("Aggiungi unità primaria", h("div", {class: "mbody"},
-    h("div", {class: "infobox"}, "Cartella o punto di mount da replicare. La primaria viene solo letta: non viene mai formattata né modificata."),
-    inp, nm, sugg.length ? h("div", {class: "dim small"}, "Volumi montati sul sistema:") : null, chips, err, go));
-  inp.focus();
+    h("div", {class: "infobox"}, "Scegli il volume da replicare (il disco del sistema operativo è proposto di default) oppure una cartella. La primaria viene solo letta: non viene mai formattata, modificata o cancellata. I dischi montati dentro a un volume non sono inclusi: aggiungili come primarie a parte."),
+    vols.length ? rows : h("div", {class: "dim small"}, "Nessuna unità rilevata: usa una cartella."),
+    customRow, inp, nm, err, go));
 }
 async function addSecondary(){
   if (!S.cfg.primaries.length){ toast("Aggiungi prima una unità primaria", "err"); return; }
@@ -2165,6 +2410,9 @@ def main():
     ap.add_argument("--data-dir", default=None, help="cartella dati (default /var/lib/justraid come root)")
     ap.add_argument("--reset-credentials", "--reset-password", dest="reset_credentials", action="store_true",
                     help="scegli di nuovo nome utente e password (da terminale) ed esci")
+    ap.add_argument("--install-service", action="store_true",
+                    help="installa il servizio di sistema: sempre acceso e avvio automatico all'accensione")
+    ap.add_argument("--uninstall-service", action="store_true", help="rimuove il servizio di sistema")
     ap.add_argument("--selftest", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
@@ -2194,17 +2442,72 @@ def main():
             print("Per cambiare utente e password serve un terminale interattivo.")
             return 1
         prompt_credentials()
-        print("Credenziali aggiornate. Se JUST RAID e' gia' in esecuzione, riavvialo.")
+        if os.path.exists(SERVICE_PATH) and service_active():
+            rc, _o, err = run(["systemctl", "restart", SERVICE_NAME], timeout=60)
+            print("Servizio riavviato con le nuove credenziali." if rc == 0
+                  else "Riavvia il servizio per applicarle: sudo systemctl restart " + SERVICE_NAME + " (" + safe(err).strip() + ")")
+        else:
+            print("Credenziali aggiornate. Se JUST RAID e' gia' in esecuzione, riavvialo.")
+        return 0
+    if args.uninstall_service:
+        try:
+            uninstall_service()
+        except UserError as e:
+            print("ERRORE: " + str(e))
+            return 1
+        print("Servizio rimosso: JUST RAID non parte piu' da solo.")
+        return 0
+    if args.install_service:
+        if not STORE.get("auth") and sys.stdin.isatty():
+            prompt_credentials()
+        try:
+            install_service(args.host, args.port, DATA_DIR)
+        except UserError as e:
+            print("ERRORE: " + str(e))
+            return 1
+        print("Servizio installato e avviato: resta acceso anche con il terminale chiuso e riparte da solo")
+        print("quando il server si riaccende. Interfaccia: http://%s:%d" % (guess_ip(), args.port))
         return 0
     if not STORE.get("auth"):
         if sys.stdin.isatty():
             prompt_credentials()
         else:
             print("Prima configurazione: apri l'interfaccia dal browser per scegliere nome utente e password.")
+    under_systemd = bool(os.environ.get("INVOCATION_ID"))
+    if not under_systemd and os.path.exists(SERVICE_PATH) and service_active():
+        print("JUST RAID e' gia' in esecuzione come servizio: http://%s:%d" % (guess_ip(), args.port))
+        print("Comandi utili: sudo systemctl status %s | sudo systemctl restart %s" % (SERVICE_NAME, SERVICE_NAME))
+        return 0
+    if (sys.stdin.isatty() and not under_systemd and not os.path.exists(SERVICE_PATH)
+            and not STORE.get("service")["declined"]):
+        try:
+            ans = input("\nVuoi che JUST RAID resti sempre acceso e parta da solo quando accendi il server\n"
+                        "(anche dopo un blackout e con il terminale chiuso)? [S/n]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = "n"
+        if ans in ("n", "no"):
+            STORE.update(lambda d: d["service"].update({"declined": True}))
+            print("Va bene. Potrai farlo in seguito con: sudo python3 justraid.py --install-service")
+        else:
+            try:
+                install_service(args.host, args.port, DATA_DIR)
+                print("\nFatto: JUST RAID e' ora un servizio. Resta acceso anche con il terminale chiuso e")
+                print("riparte da solo all'accensione. Interfaccia: http://%s:%d" % (guess_ip(), args.port))
+                return 0
+            except UserError as e:
+                print("\nServizio non installato: " + str(e))
+                print("Riprova in seguito con: sudo python3 justraid.py --install-service")
+                print("Per ora JUST RAID parte solo in questo terminale.\n")
 
     if not IS_ROOT:
         print("ATTENZIONE: non sei root. Formattazione e montaggio delle secondarie non funzioneranno (usa sudo).")
 
+    try:
+        ensure_default_primary()
+    except Exception as e:
+        L("error", "Primaria predefinita non impostata: %s" % e)
+    if STORE.get("last_scheduled_run") is None:
+        mark_scheduled()
     L("info", "JUST RAID %s avviato (dati in %s)" % (VERSION, DATA_DIR))
     threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=updater_loop, daemon=True).start()
@@ -2214,7 +2517,7 @@ def main():
     except OSError as e:
         print("Impossibile aprire %s:%d - %s" % (args.host, args.port, e.strerror or e))
         return 1
-    print("Interfaccia: http://%s:%d" % (socket.gethostname(), args.port))
+    print("Interfaccia: http://%s:%d" % (guess_ip(), args.port))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
