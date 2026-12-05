@@ -8,7 +8,10 @@ JUST RAID - replica additiva primaria -> secondarie con interfaccia web cyberpun
   * Le unita' SECONDARIE vengono formattate (con conferma) SOLO la prima volta che
     vengono aggiunte, con lo stesso filesystem della primaria.
   * Ad ogni ciclo i file presenti sulla primaria e mancanti (o piu' vecchi) sulla
-    secondaria vengono copiati. Sulla secondaria non viene MAI cancellato nulla.
+    secondaria vengono copiati e, se l'opzione e' attiva (predefinito), i file e le cartelle
+    cancellati dalla primaria vengono cancellati anche dalla secondaria. Le cancellazioni
+    sono protette: non avvengono se la primaria e' vuota o illeggibile, o se sono troppe
+    (oltre il 30% della secondaria) senza una conferma esplicita.
 
 Avvio (servono i permessi di root per formattare e montare):
     sudo python3 justraid.py
@@ -54,7 +57,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # >>> LINK DI AGGIORNAMENTO <<<
 # Link "raw" del file nel repository GitHub (il link normale /blob/ non va bene:
@@ -190,7 +193,8 @@ def default_config():
         "primaries": [],
         "secondaries": [],
         "schedule": {"enabled": True, "time": "03:00", "days": [0, 1, 2, 3, 4, 5, 6], "clock_format": "24"},
-        "settings": {"update_url": "", "auto_update": True, "update_interval_h": 6, "update_modified": True},
+        "settings": {"update_url": "", "auto_update": True, "update_interval_h": 6, "update_modified": True,
+                     "mirror_deletes": True},
         "history": [],
     }
 
@@ -813,7 +817,8 @@ class Ctl:
 
 
 def new_stats():
-    return {"scanned": 0, "new": 0, "updated": 0, "bytes": 0, "errors": 0, "skipped": 0}
+    return {"scanned": 0, "new": 0, "updated": 0, "bytes": 0, "errors": 0, "skipped": 0,
+            "deleted": 0, "blocked": 0, "note": "", "conflicts": 0}
 
 
 def excluded_name(name):
@@ -860,7 +865,7 @@ def copy_file(src, dst, src_st, ctl, st):
         raise
 
 
-def sync_tree(src_root, dst_root, update_modified, ctl, st):
+def sync_tree(src_root, dst_root, update_modified, ctl, st, mirror=False):
     src_root = os.path.realpath(src_root)
     excl = abs_excludes(src_root)
     if os.stat(src_root).st_dev == os.stat(dst_root).st_dev:
@@ -875,6 +880,15 @@ def sync_tree(src_root, dst_root, update_modified, ctl, st):
         elif logged["err"] == 100:
             L("error", "Troppi errori: i successivi non vengono piu' elencati")
         logged["err"] += 1
+
+    def conflict(msg):
+        """Elemento di tipo diverso tra primaria e secondaria. Con le cancellazioni attive viene
+        risolto dalla fase di cancellazione (e da una seconda passata), altrimenti e' un errore."""
+        if mirror:
+            st["conflicts"] += 1
+            L("warning", msg)
+        else:
+            note_err(msg)
 
     def note_copy(kind, rel):
         if logged["copy"] < 300:
@@ -902,18 +916,24 @@ def sync_tree(src_root, dst_root, update_modified, ctl, st):
         rel = "" if rel == "." else rel
         ddir = os.path.join(dst_root, rel) if rel else dst_root
         try:
-            if rel and not os.path.isdir(ddir):
-                os.makedirs(ddir, exist_ok=True)
-                try:
-                    dst_st = os.stat(dirpath)
-                    shutil.copymode(dirpath, ddir)
-                    _chown_like(dst_st, ddir)
-                except OSError:
-                    pass
+            if rel:
+                if os.path.islink(ddir) or (os.path.lexists(ddir) and not os.path.isdir(ddir)):
+                    raise FileExistsError("tipo diverso sulla secondaria")
+                if not os.path.isdir(ddir):
+                    os.makedirs(ddir, exist_ok=True)
+                    try:
+                        dst_st = os.stat(dirpath)
+                        shutil.copymode(dirpath, ddir)
+                        _chown_like(dst_st, ddir)
+                    except OSError:
+                        pass
             if not os.path.isdir(ddir):
                 raise OSError("non e' una cartella")
         except OSError as e:
-            note_err("Cartella non creata %s: %s" % (ddir, getattr(e, "strerror", None) or e))
+            if os.path.lexists(ddir) and (os.path.islink(ddir) or not os.path.isdir(ddir)):
+                conflict("Conflitto di tipo sulla secondaria (non e' una cartella): %s" % ddir)
+            else:
+                note_err("Cartella non creata %s: %s" % (ddir, getattr(e, "strerror", None) or e))
             dirnames[:] = []
             continue
 
@@ -956,7 +976,7 @@ def sync_tree(src_root, dst_root, update_modified, ctl, st):
                 if dstat is None:
                     kind = "new"
                 elif not stat.S_ISREG(dstat.st_mode):
-                    note_err("Conflitto (non e' un file sulla secondaria): %s" % relf)
+                    conflict("Conflitto di tipo sulla secondaria (non e' un file): %s" % relf)
                     continue
                 elif update_modified and (dstat.st_size != sst.st_size or sst.st_mtime - dstat.st_mtime > 2.0):
                     kind = "updated"
@@ -978,6 +998,149 @@ def sync_tree(src_root, dst_root, update_modified, ctl, st):
     return st
 
 
+MARKER_NAME = ".justraid-unit.json"
+DEL_FRACTION = 0.30
+DEL_MIN = 50
+
+
+def _count_items(path):
+    """Numero di elementi (file, link, cartelle) in path, compreso path stesso."""
+    n = 1
+    for _dp, dn, fn in os.walk(path, followlinks=False):
+        n += len(dn) + len(fn)
+    return n
+
+
+def prune_extra(src_root, dst_root, ctl, st, force=False):
+    """Cancella dalla secondaria cio' che non esiste piu' sulla primaria.
+    Opera SOLO dentro dst_root: la primaria viene soltanto interrogata (lexists)."""
+    src_root = os.path.realpath(src_root)
+    dst_real = os.path.realpath(dst_root)
+    excl = abs_excludes(src_root)
+
+    def skip(note):
+        st["note"] = note
+        L("warning", note)
+
+    if st["errors"]:
+        return skip("Cancellazioni saltate: ci sono stati errori di lettura/copia sulla primaria")
+    try:
+        src_entries = [e for e in os.listdir(src_root) if not excluded_name(e)]
+        dst_entries = [e for e in os.listdir(dst_real) if not excluded_name(e) and e != MARKER_NAME]
+    except OSError as e:
+        return skip("Cancellazioni saltate: impossibile leggere le cartelle (%s)" % (e.strerror or e))
+    if not src_entries:
+        if dst_entries:
+            return skip("Cancellazioni saltate: la primaria risulta vuota (disco non montato?)")
+        return
+
+    extra_files, extra_dirs = [], []
+    total = 0
+    extra = 0
+    mismatch = 0
+    for dirpath, dirnames, filenames in os.walk(dst_real, topdown=True, followlinks=False):
+        ctl.check()
+        rel = os.path.relpath(dirpath, dst_real)
+        rel = "" if rel == "." else rel
+        keep = []
+        for d in dirnames:
+            dstp = os.path.join(dirpath, d)
+            srcp = os.path.join(src_root, rel, d)
+            if excluded_name(d) or srcp in excl:
+                continue
+            total += 1
+            if os.path.islink(dstp):
+                if not os.path.lexists(srcp):
+                    extra_files.append(dstp)
+                    extra += 1
+                elif not os.path.islink(srcp):
+                    extra_files.append(dstp)        # sulla primaria ora e' una cartella/file vero
+                    extra += 1
+                    mismatch += 1
+                continue
+            if os.path.ismount(srcp):
+                continue                        # un altro volume montato sulla primaria: non si tocca
+            if not os.path.lexists(srcp) or os.path.islink(srcp) or not os.path.isdir(srcp):
+                n = _count_items(dstp)
+                extra_dirs.append(dstp)
+                total += n - 1
+                extra += n
+                if os.path.lexists(srcp):
+                    mismatch += 1
+                continue
+            keep.append(d)
+        dirnames[:] = keep
+        for f in filenames:
+            if excluded_name(f) or (rel == "" and f == MARKER_NAME):
+                continue
+            fp = os.path.join(dirpath, f)
+            if f.endswith(TMP_SUFFIX):
+                try:
+                    os.remove(fp)               # residuo di una copia interrotta (blackout): e' nostro
+                except OSError:
+                    pass
+                continue
+            srcp = os.path.join(src_root, rel, f)
+            if srcp in excl:
+                continue
+            total += 1
+            if not os.path.lexists(srcp):
+                extra_files.append(fp)
+                extra += 1
+            elif os.path.islink(fp) != os.path.islink(srcp) or (os.path.isdir(srcp) and not os.path.islink(srcp)):
+                extra_files.append(fp)              # tipo diverso (file/link/cartella): va ricreato
+                extra += 1
+                mismatch += 1
+    if not extra:
+        return
+    if not force and extra > DEL_MIN and extra > DEL_FRACTION * total:
+        st["blocked"] = extra
+        return skip("%d cancellazioni in sospeso bloccate dalla soglia di sicurezza (oltre il %d%% della "
+                    "secondaria): se sono volute usa 'Conferma cancellazioni'" % (extra, int(DEL_FRACTION * 100)))
+
+    logged = [0]
+
+    def inside(path):
+        parent = os.path.realpath(os.path.dirname(path))
+        return parent == dst_real or parent.startswith(dst_real + os.sep)
+
+    def remove_entry(path, is_dir):
+        if not inside(path):
+            st["errors"] += 1
+            L("error", "Cancellazione rifiutata (fuori dalla secondaria): %s" % path)
+            return
+        try:
+            if is_dir:
+                os.rmdir(path)
+            else:
+                os.remove(path)
+            st["deleted"] += 1
+            jadd(deleted=1)
+            if logged[0] < 300:
+                L("info", "cancellato: %s" % os.path.relpath(path, dst_real))
+            elif logged[0] == 300:
+                L("info", "Molte cancellazioni: le successive non vengono piu' elencate")
+            logged[0] += 1
+        except OSError as e:
+            st["errors"] += 1
+            jadd(errors=1)
+            L("error", "Cancellazione non riuscita %s: %s" % (os.path.relpath(path, dst_real), e.strerror or e))
+
+    for fp in extra_files:
+        ctl.check()
+        remove_entry(fp, False)
+    for dp in extra_dirs:
+        for dirpath, dirnames, filenames in os.walk(dp, topdown=False, followlinks=False):
+            ctl.check()
+            for f in filenames:
+                remove_entry(os.path.join(dirpath, f), False)
+            for d in dirnames:
+                full = os.path.join(dirpath, d)
+                remove_entry(full, not os.path.islink(full))
+        remove_entry(dp, False if os.path.islink(dp) else True)
+    st["conflicts"] += mismatch
+
+
 def validate_primary_runtime(path):
     if not os.path.isdir(path):
         raise UserError("La primaria non e' raggiungibile: " + path)
@@ -985,16 +1148,18 @@ def validate_primary_runtime(path):
         raise UserError("Nessun permesso di lettura sulla primaria: " + path)
 
 
-def run_cycle(trigger):
+def run_cycle(trigger, force_delete=False):
     cfg = STORE.snapshot()
     secs = cfg["secondaries"]
     upd_mod = bool(cfg["settings"].get("update_modified", True))
+    mirror = bool(cfg["settings"].get("mirror_deletes", True))
     with JOB_LOCK:
         JOB.clear()
         JOB.update({
             "running": True, "trigger": trigger, "started": time.time(), "finished": None,
             "total": len(secs), "index": 0, "current": "", "current_id": "", "phase": "avvio",
             "scanned": 0, "new": 0, "updated": 0, "bytes": 0, "errors": 0, "file": "", "cancel": False,
+            "deleted": 0,
         })
     L("info", "Ciclo di controllo avviato (%s)" % trigger)
     started = time.time()
@@ -1005,7 +1170,8 @@ def run_cycle(trigger):
     for i, sec in enumerate(secs):
         jset(index=i + 1, current=sec["name"], current_id=sec["id"], phase="preparazione", file="")
         res = {"id": sec["id"], "name": sec["name"], "status": "ok", "message": "",
-               "new": 0, "updated": 0, "bytes": 0, "errors": 0, "scanned": 0, "free": None, "total": None}
+               "new": 0, "updated": 0, "bytes": 0, "errors": 0, "scanned": 0, "deleted": 0, "blocked": 0,
+               "free": None, "total": None}
         st = new_stats()
         stop = False
         try:
@@ -1018,16 +1184,28 @@ def run_cycle(trigger):
             jset(phase="montaggio")
             with MountedSecondary(sec) as mnt:
                 jset(phase="confronto e copia")
-                sync_tree(prim["path"], mnt.mp, upd_mod, ctl, st)
+                sync_tree(prim["path"], mnt.mp, upd_mod, ctl, st, mirror)
+                if mirror:
+                    jset(phase="cancellazioni", file="")
+                    prune_extra(prim["path"], mnt.mp, ctl, st, force_delete)
+                    if st["conflicts"]:
+                        st["conflicts"] = 0
+                        jset(phase="seconda passata", file="")
+                        sync_tree(prim["path"], mnt.mp, upd_mod, ctl, st, mirror)
                 jset(phase="chiusura")
                 try:
                     du = shutil.disk_usage(mnt.mp)
                     res["free"], res["total"] = du.free, du.total
                 except OSError:
                     pass
+            msgs = []
             if st["errors"]:
+                msgs.append("%d operazioni non riuscite" % st["errors"])
+            if st["note"]:
+                msgs.append(st["note"])
+            if msgs:
                 res["status"] = "warn"
-                res["message"] = "%d file non copiati" % st["errors"]
+                res["message"] = "; ".join(msgs)
         except Cancelled:
             res.update(status="annullato", message="Annullato dall'utente")
             stop = True
@@ -1040,11 +1218,11 @@ def run_cycle(trigger):
         except Exception as e:
             res.update(status="errore", message="Errore imprevisto: %s" % e)
             L("error", "%s: errore imprevisto: %s" % (sec["name"], e))
-        for k in ("new", "updated", "bytes", "errors", "scanned"):
+        for k in ("new", "updated", "bytes", "errors", "scanned", "deleted", "blocked"):
             res[k] = st[k]
         results.append(res)
-        L("info", "%s: %s - %d nuovi, %d aggiornati, %s copiati, %d errori%s" % (
-            sec["name"], res["status"], res["new"], res["updated"], fmt_bytes(res["bytes"]), res["errors"],
+        L("info", "%s: %s - %d nuovi, %d aggiornati, %d cancellati, %s copiati, %d errori%s" % (
+            sec["name"], res["status"], res["new"], res["updated"], res["deleted"], fmt_bytes(res["bytes"]), res["errors"],
             (" - " + res["message"]) if res["message"] else ""))
         if stop:
             break
@@ -1060,6 +1238,7 @@ def run_cycle(trigger):
                 if s["id"] == r["id"]:
                     s["last"] = {"ts": started, "status": r["status"], "message": r["message"],
                                  "new": r["new"], "updated": r["updated"], "bytes": r["bytes"],
+                                 "deleted": r["deleted"], "blocked": r["blocked"],
                                  "errors": r["errors"], "free": r["free"], "total": r["total"]}
     try:
         STORE.update(persist)
@@ -1078,9 +1257,9 @@ def fmt_bytes(n):
     return "%d B" % n
 
 
-def _job_main(trigger):
+def _job_main(trigger, force_delete=False):
     try:
-        run_cycle(trigger)
+        run_cycle(trigger, force_delete)
     except Exception as e:
         L("error", "Ciclo interrotto da errore imprevisto: %s" % e)
         jset(running=False, finished=time.time(), phase="inattivo", current="", current_id="", file="")
@@ -1088,11 +1267,11 @@ def _job_main(trigger):
         RUN_LOCK.release()
 
 
-def start_job(trigger):
+def start_job(trigger, force_delete=False):
     if not RUN_LOCK.acquire(blocking=False):
         return False
     try:
-        threading.Thread(target=_job_main, args=(trigger,), daemon=True).start()
+        threading.Thread(target=_job_main, args=(trigger, force_delete), daemon=True).start()
     except Exception:
         RUN_LOCK.release()
         raise
@@ -1612,14 +1791,16 @@ def api_settings(b):
     if interval < 1 or interval > 168:
         raise UserError("L'intervallo deve essere tra 1 e 168 ore")
     st = {"auto_update": bool(b.get("auto_update")),
-          "update_interval_h": interval, "update_modified": bool(b.get("update_modified"))}
+          "update_interval_h": interval, "update_modified": bool(b.get("update_modified")),
+          "mirror_deletes": bool(b.get("mirror_deletes"))}
     STORE.update(lambda d: d["settings"].update(st))
     L("info", "Opzioni salvate")
     return {}
 
 
-def api_check(_b):
-    if not start_job("manuale"):
+def api_check(b):
+    force = bool((b or {}).get("force_delete"))
+    if not start_job("manuale (cancellazioni confermate)" if force else "manuale", force):
         raise UserError("Un ciclo e' gia' in corso")
     return {"started": True}
 
@@ -1851,12 +2032,11 @@ header.top{display:flex;align-items:center;justify-content:space-between;gap:16p
 .meter i{position:absolute;inset:0;width:0;background:var(--yel)}
 .meter.run i{width:35%;animation:sweep 1.2s linear infinite}
 @keyframes sweep{from{left:-35%}to{left:100%}}
-.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px 16px;margin:14px 0 0}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 16px;margin:14px 0 0}
 .stats div{min-width:0}
-.stats dt{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stats dt{color:var(--dim);font-size:12px}
 .stats dd{margin:0;font:600 20px/1.2 var(--head);color:var(--txt)}
 .stats dd.bad{color:var(--mag)}
-@media(max-width:620px){.stats{grid-template-columns:repeat(3,1fr)}}
 .hero-r{display:flex;flex-direction:column;align-items:stretch;gap:10px;min-width:190px}
 .next{color:var(--dim);font-size:12px;text-align:center}
 .btn{appearance:none;border:0;cursor:pointer;font:600 14px var(--head);letter-spacing:.06em;
@@ -1895,7 +2075,8 @@ header.top{display:flex;align-items:center;justify-content:space-between;gap:16p
 .trash:hover{color:var(--mag);border-color:var(--mag)}
 .fld{display:flex;align-items:center;gap:10px;margin:8px 0;flex-wrap:wrap}
 .fld label{color:var(--dim)}
-.fld input[type=checkbox],.fld input[type=radio]{accent-color:var(--cyan);width:16px;height:16px}
+.fld input[type=checkbox],.fld input[type=radio]{accent-color:var(--cyan);width:16px;height:16px;flex:none}
+.fld input[type=checkbox]+label{flex:1 1 0;min-width:0}
 .time{display:flex;align-items:center;gap:6px}
 .time select{width:auto;min-width:64px;margin:0}
 .big-t{font:700 26px var(--head);color:var(--yel);letter-spacing:.05em}
@@ -1939,6 +2120,7 @@ header.top{display:flex;align-items:center;justify-content:space-between;gap:16p
           <div><dt>Scansionati</dt><dd id="st-scanned">0</dd></div>
           <div><dt>Nuovi</dt><dd id="st-new">0</dd></div>
           <div><dt>Aggiornati</dt><dd id="st-updated">0</dd></div>
+          <div><dt>Cancellati</dt><dd id="st-deleted">0</dd></div>
           <div><dt>Copiati</dt><dd id="st-bytes">0 B</dd></div>
           <div><dt>Errori</dt><dd id="st-errors">0</dd></div>
         </dl>
@@ -1946,6 +2128,7 @@ header.top{display:flex;align-items:center;justify-content:space-between;gap:16p
       <div class="hero-r">
         <button class="btn big" id="btn-check">Check manuale</button>
         <button class="btn ghost" id="btn-cancel" hidden>Annulla ciclo</button>
+        <button class="btn danger" id="btn-force" hidden>Conferma cancellazioni in sospeso</button>
         <div class="next" id="next"></div>
       </div>
     </section>
@@ -2078,10 +2261,14 @@ function renderJob(){
   $("#st-scanned").textContent = j.scanned || 0;
   $("#st-new").textContent = j.new || 0;
   $("#st-updated").textContent = j.updated || 0;
+  $("#st-deleted").textContent = j.deleted || 0;
   $("#st-bytes").textContent = fmtBytes(j.bytes || 0);
   var er = $("#st-errors"); er.textContent = j.errors || 0; er.className = j.errors ? "bad" : "";
   $("#btn-check").disabled = run;
   $("#btn-cancel").hidden = !run;
+  var pend = 0;
+  if (!run && S.history.length) S.history[0].results.forEach(function(r){ pend += r.blocked || 0; });
+  $("#btn-force").hidden = !pend; $("#btn-force").dataset.pending = String(pend);
   var nr = S.next_run;
   $("#next").textContent = nr ? "Prossimo check: " + DAYS[nr.weekday] + " " + nr.date.slice(8, 10) + "/" + nr.date.slice(5, 7) + " " + fmtTime(nr.time, S.cfg.schedule.clock_format) : "Pianificazione disattivata";
 }
@@ -2104,7 +2291,7 @@ function renderUnits(){
   secs.forEach(function(s){
     var prim = prims.filter(function(p){ return p.id === s.primary_id; })[0];
     var active = S.job.running && S.job.current_id === s.id;
-    var last = s.last ? ("Ultimo: " + fmtStamp(s.last.ts) + " · " + s.last.status + " · +" + s.last.new + " nuovi, " + s.last.updated + " aggiornati, " + fmtBytes(s.last.bytes) + (s.last.errors ? ", " + s.last.errors + " errori" : "") + (s.last.message ? " · " + s.last.message : "")) : "Mai sincronizzata";
+    var last = s.last ? ("Ultimo: " + fmtStamp(s.last.ts) + " · " + s.last.status + " · +" + s.last.new + " nuovi, " + s.last.updated + " aggiornati, " + fmtBytes(s.last.bytes) + (s.last.deleted ? ", " + s.last.deleted + " cancellati" : "") + (s.last.errors ? ", " + s.last.errors + " errori" : "") + (s.last.message ? " · " + s.last.message : "")) : "Mai sincronizzata";
     var space = (s.total != null && s.free != null) ? " · liberi " + fmtBytes(s.free) + " di " + fmtBytes(s.total) : (s.last && s.last.free != null ? " · liberi " + fmtBytes(s.last.free) + " di " + fmtBytes(s.last.total) + " all'ultimo ciclo" : "");
     X.append(h("div", {class: "card" + (active ? " active" : "")},
       h("div", {class: "row"},
@@ -2170,19 +2357,22 @@ function renderOpts(){
   if (!changed("opts", S.cfg.settings) && $("#opts").firstChild) return;
   var st = S.cfg.settings, box = $("#opts"); box.replaceChildren();
   var um = h("input", {type: "checkbox", id: "o-um", checked: st.update_modified, onchange: function(){ optsDirty = true; }});
+  var md = h("input", {type: "checkbox", id: "o-md", checked: st.mirror_deletes, onchange: function(){ optsDirty = true; }});
   var au = h("input", {type: "checkbox", id: "o-au", checked: st.auto_update, onchange: function(){ optsDirty = true; }});
   var iv = h("input", {type: "number", class: "in", id: "o-iv", min: "1", max: "168", value: String(st.update_interval_h), oninput: function(){ optsDirty = true; }});
   var err = h("div", {class: "err"});
   var save = h("button", {class: "btn cy", onclick: async function(){
     err.textContent = ""; save.disabled = true;
-    try { await api("/api/settings", {update_modified: um.checked, auto_update: au.checked, update_interval_h: iv.value}); optsDirty = false; toast("Opzioni salvate", "ok"); await refresh(); }
+    try { await api("/api/settings", {update_modified: um.checked, mirror_deletes: md.checked, auto_update: au.checked, update_interval_h: iv.value}); optsDirty = false; toast("Opzioni salvate", "ok"); await refresh(); }
     catch (e) { err.textContent = e.message; }
     save.disabled = false; }}, "Salva opzioni");
   box.append(
+    h("div", {class: "fld"}, md, h("label", {for: "o-md"}, "Cancella dalla secondaria ciò che viene cancellato dalla primaria")),
+    h("div", {class: "dim small"}, "Se attivo, i file e le cartelle eliminati dalla primaria vengono eliminati anche dalla secondaria; se disattivo restano sulla secondaria. La primaria non viene mai toccata. Per sicurezza non cancella nulla se la primaria risulta vuota o illeggibile, e si ferma in attesa di conferma se le cancellazioni sono troppe (oltre il 30% della secondaria)."),
     h("div", {class: "fld"}, um, h("label", {for: "o-um"}, "Aggiorna anche i file modificati sulla primaria")),
-    h("div", {class: "dim small"}, "Se attivo, un file modificato sulla primaria viene riscritto anche sulla secondaria; se disattivo vengono copiati solo i file nuovi. In nessun caso viene cancellato qualcosa dalla secondaria: i file eliminati dalla primaria restano sulla secondaria."),
+    h("div", {class: "dim small"}, "Se attivo, un file modificato sulla primaria viene riscritto anche sulla secondaria; se disattivo vengono copiati solo i file nuovi."),
     h("div", {class: "fld"}, au, h("label", {for: "o-au"}, "Aggiornamento automatico del programma")),
-    h("div", {class: "fld"}, h("label", {for: "o-iv"}, "Controlla ogni (ore)"), iv),
+    h("div", {class: "fld"}, h("label", {for: "o-iv"}, "Cerca nuove versioni del programma ogni (ore)"), iv),
     err, save);
 }
 function renderService(){
@@ -2216,7 +2406,7 @@ function renderHist(){
   S.history.slice(0, 8).forEach(function(e){
     box.append(h("div", {class: "hist"},
       h("div", {class: "h1"}, h("span", null, fmtStamp(e.ts) + " · " + e.trigger + " · " + e.duration + " s"), h("span", {class: "tag " + (e.ok ? "ok" : "bad")}, e.ok ? "ok" : "problemi")),
-      e.results.map(function(r){ return h("div", {class: "ln dim small"}, r.name + ": " + r.status + " · +" + r.new + " nuovi, " + r.updated + " agg., " + fmtBytes(r.bytes) + (r.errors ? ", " + r.errors + " errori" : "") + (r.message ? " · " + r.message : "")); })));
+      e.results.map(function(r){ return h("div", {class: "ln dim small"}, r.name + ": " + r.status + " · +" + r.new + " nuovi, " + r.updated + " agg., " + (r.deleted || 0) + " canc., " + fmtBytes(r.bytes) + (r.errors ? ", " + r.errors + " errori" : "") + (r.message ? " · " + r.message : "")); })));
   });
 }
 function renderLog(){
@@ -2330,6 +2520,12 @@ $("#btn-check").addEventListener("click", async function(){
 });
 $("#btn-cancel").addEventListener("click", async function(){
   try { await api("/api/cancel", {}); toast("Annullamento richiesto", "ok"); } catch (e) { toast(e.message, "err"); }
+  refresh();
+});
+$("#btn-force").addEventListener("click", async function(){
+  var n = $("#btn-force").dataset.pending || "0";
+  if (!confirm("Ci sono " + n + " cancellazioni in sospeso, bloccate dalla soglia di sicurezza.\nSe sono volute (hai davvero eliminato quei file dalla primaria), verranno cancellate anche dalla secondaria. Procedere?")) return;
+  try { await api("/api/check", {force_delete: true}); toast("Check con cancellazioni avviato", "ok"); } catch (e) { toast(e.message, "err"); }
   refresh();
 });
 $("#btn-addp").addEventListener("click", addPrimary);
