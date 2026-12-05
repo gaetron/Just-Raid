@@ -43,6 +43,7 @@ import json
 import logging
 import logging.handlers
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -57,7 +58,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 
 # >>> LINK DI AGGIORNAMENTO <<<
 # Link "raw" del file nel repository GitHub (il link normale /blob/ non va bene:
@@ -113,9 +114,9 @@ def L(level, msg):
     getattr(log, level)(safe(msg))
 
 
-def run(cmd, timeout=30):
+def run(cmd, timeout=30, input_text=None):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=input_text,
                            env=dict(os.environ, LC_ALL="C"), errors="replace")
         return p.returncode, p.stdout, p.stderr
     except FileNotFoundError:
@@ -580,6 +581,23 @@ def primary_info(path, max_age=30):
     return v
 
 
+def _raw_mounts(nodes, path, seen=None):
+    """Tutti i punti di mount sotto path, compreso lo swap attivo ('[SWAP]')."""
+    if seen is None:
+        seen = set()
+    if path in seen or path not in nodes:
+        return []
+    seen.add(path)
+    res = list(nodes[path]["mountpoints"])
+    for c in nodes[path]["children"]:
+        res += _raw_mounts(nodes, c, seen)
+    return res
+
+
+MEMBER_FS = BLOCKED_FS - {"swap"}
+MIN_CLONE_DISK = 8 * 1024 ** 3
+
+
 def list_candidates(cfg, nodes):
     protected = set()
     for p in cfg["primaries"]:
@@ -606,11 +624,31 @@ def list_candidates(cfg, nodes):
             reason = "contiene " + n["fstype"]
         elif n["size"] < 64 * 1024 * 1024:
             reason = "troppo piccola"
+        whole_ok, whole_reason = False, ""
+        if n["type"] == "disk":
+            kids = [nodes[c] for c in n["children"] if c in nodes]
+            if n["tops"] & protected:
+                whole_reason = "stesso disco della primaria o del sistema"
+            elif subtree_mounts(nodes, path):
+                whole_reason = "ha partizioni montate"
+            elif "[SWAP]" in _raw_mounts(nodes, path):
+                whole_reason = "ha uno swap attivo"
+            elif n["fstype"] in MEMBER_FS or any(k["fstype"] in MEMBER_FS for k in kids):
+                whole_reason = "contiene membri RAID/LVM/LUKS"
+            elif any((x["uuid"] or "").lower() in registered for x in [n] + kids if x["uuid"]):
+                whole_reason = "gia' registrata"
+            elif n["size"] < MIN_CLONE_DISK:
+                whole_reason = "troppo piccolo per un clone avviabile (minimo 8 GB)"
+            else:
+                whole_ok = True
         out.append({
             "path": path, "name": n["name"], "type": n["type"], "size": n["size"],
             "fstype": n["fstype"], "label": n["label"], "uuid": n["uuid"],
             "model": n["model"], "tran": n["tran"], "rm": n["rm"],
             "eligible": not reason, "reason": reason,
+            "whole_ok": whole_ok, "whole_reason": whole_reason,
+            "parts": [{"path": k["path"], "fstype": k["fstype"], "label": k["label"], "size": k["size"]}
+                      for k in [nodes[c] for c in n["children"] if c in nodes]],
         })
     return out
 
@@ -727,11 +765,22 @@ def mkfs_cmd(fs, dev, label, whole_disk=False):
 # Montaggio secondarie
 # ----------------------------------------------------------------------------
 
+def _umount_retry(path, retries=5):
+    err = ""
+    for _ in range(retries):
+        rc, _o, err = run(["umount", path], timeout=60)
+        if rc == 0:
+            return True, ""
+        time.sleep(1.5)
+    return False, err
+
+
 class MountedSecondary:
     def __init__(self, sec):
         self.sec = sec
         self.mp = None
         self.we_mounted = False
+        self.extra = []              # partizioni aggiuntive montate (boot, EFI) del clone avviabile
 
     def __enter__(self):
         nodes = get_nodes(0)
@@ -739,6 +788,16 @@ class MountedSecondary:
         if not node:
             raise UserError("Unita' non collegata (UUID %s)" % self.sec["uuid"])
         mps = [m for m in node["mountpoints"] if m.startswith("/")]
+        stale = [m for m in mps if m == MOUNT_BASE or m.startswith(MOUNT_BASE + "/")]
+        if stale and IS_ROOT:
+            # residui di un ciclo interrotto (crash o blackout durante il ciclo): si smonta tutto
+            for m in stale:
+                rc, _o, _e = run(["umount", "-R", m], timeout=60)
+                if rc != 0:
+                    run(["umount", "-R", "-l", m], timeout=60)
+            nodes = get_nodes(0)
+            node = resolve_node(nodes, self.sec["uuid"]) or node
+            mps = [m for m in node["mountpoints"] if m.startswith("/")]
         if mps:
             self.mp = mps[0]
         else:
@@ -755,25 +814,46 @@ class MountedSecondary:
                 raise UserError("Montaggio fallito: " + safe(err or out).strip())
             self.mp = mp
             self.we_mounted = True
-        if not os.access(self.mp, os.W_OK):
+        try:
+            if self.sec.get("bootable"):
+                self._mount_extra()
+            if not os.access(self.mp, os.W_OK):
+                raise UserError("L'unita' e' montata in sola lettura o senza permessi di scrittura")
+        except BaseException:
             self.__exit__(None, None, None)
-            raise UserError("L'unita' e' montata in sola lettura o senza permessi di scrittura")
+            raise
         return self
 
+    def _mount_extra(self):
+        for role, rel in (("boot", "boot"), ("esp", "boot/efi")):
+            part = (self.sec.get("parts") or {}).get(role)
+            if not part:
+                continue
+            node = resolve_node(get_nodes(0), part["uuid"])
+            if not node:
+                raise UserError("Partizione '%s' della secondaria non trovata (UUID %s)" % (role, part["uuid"]))
+            if any(m.startswith("/") for m in node["mountpoints"]):
+                raise UserError("La partizione '%s' della secondaria e' gia' montata altrove: smontala" % role)
+            tgt = os.path.join(self.mp, rel)
+            os.makedirs(tgt, exist_ok=True)
+            rc, out, err = run(["mount", node["path"], tgt], timeout=120)
+            if rc != 0:
+                raise UserError("Montaggio della partizione '%s' fallito: %s" % (role, safe(err or out).strip()))
+            self.extra.append(tgt)
+
     def __exit__(self, *a):
+        for tgt in reversed(self.extra):
+            ok, err = _umount_retry(tgt)
+            if not ok:
+                run(["umount", "-l", tgt], timeout=60)
+                L("warning", "Smontaggio rimandato per %s: %s" % (tgt, safe(err).strip()))
+        self.extra = []
         if self.we_mounted and self.mp:
             try:
                 os.sync()
             except Exception:
                 pass
-            ok = False
-            err = ""
-            for _ in range(5):
-                rc, _o, err = run(["umount", self.mp], timeout=60)
-                if rc == 0:
-                    ok = True
-                    break
-                time.sleep(1.5)
+            ok, err = _umount_retry(self.mp)
             if ok:
                 try:
                     os.rmdir(self.mp)
@@ -783,6 +863,405 @@ class MountedSecondary:
                 L("warning", "Smontaggio non riuscito per %s: %s" % (self.mp, safe(err).strip()))
             self.we_mounted = False
         return False
+
+
+# ----------------------------------------------------------------------------
+# Clone avviabile del disco di sistema (primaria "/")
+# ----------------------------------------------------------------------------
+
+BOOT_FS_OK = ("ext2", "ext3", "ext4", "xfs")
+GUID_ESP = "C12A7328-F81F-11D2-BA4B-00A0C93B5D4E"
+GUID_LINUX = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+GUID_BIOSBOOT = "21686148-6449-6E6F-744E-656564454649"
+MiB = 1024 * 1024
+TWO_TIB = 2 * 1024 ** 4 - MiB
+PRIMARY_ROOT = "/"                                     # radice del sistema da clonare (cambia solo nei test)
+
+
+def _proot(path):
+    return path if PRIMARY_ROOT == "/" else os.path.join(PRIMARY_ROOT, path.lstrip("/"))
+
+
+BOOT_MANAGED = ("etc/fstab", "boot/grub/grub.cfg")     # generati per il clone, non copiati
+BOOT_KEEP = ("boot/grub/",)                            # gestito da grub-install: non si cancella
+SKELETON = (("dev", 0o755), ("proc", 0o555), ("sys", 0o555), ("run", 0o755), ("tmp", 0o1777),
+            ("mnt", 0o755), ("media", 0o755), ("boot", 0o755))
+PSEUDO_FS = {"proc", "sysfs", "tmpfs", "devpts", "devtmpfs", "cgroup", "cgroup2", "overlay", "none",
+             "securityfs", "debugfs", "tracefs", "configfs", "fusectl", "mqueue", "hugetlbfs", "ramfs",
+             "squashfs", "efivarfs", "bpf", "pstore", "autofs", "binfmt_misc", "rpc_pipefs", "swap"}
+ROLE_BY_MNT = {"/": "root", "/boot": "boot", "/boot/efi": "esp", "/efi": "esp"}
+
+
+def part_path(disk, n):
+    return disk + ("p" if disk[-1:].isdigit() else "") + str(n)
+
+
+def _node_for_source(nodes, src):
+    n = nodes.get(src)
+    if n:
+        return n
+    if src.startswith("/dev/"):
+        rs = os.path.realpath(src)
+        for p, x in nodes.items():
+            if os.path.realpath(p) == rs:
+                return x
+    return None
+
+
+def _mount_source(path):
+    rc, out, _ = run(["findmnt", "-n", "-o", "SOURCE", "--target", path])
+    if rc == 0 and out.strip():
+        return re.sub(r"\[.*\]\s*$", "", out.strip().splitlines()[0].strip())
+    return ""
+
+
+def _fill_uuid(node):
+    if node and not node["uuid"]:
+        pr = probe_device(node["path"])
+        if pr and pr["uuid"]:
+            node = dict(node, uuid=pr["uuid"], fstype=node["fstype"] or pr["fstype"])
+    return node
+
+
+def detect_boot_info():
+    """Come e' avviato il server (primaria '/'). Solleva UserError se il clone avviabile non e' possibile."""
+    if platform.machine() != "x86_64":
+        raise UserError("Il clone avviabile e' supportato solo su PC x86_64")
+    if not (os.path.isfile("/usr/sbin/update-grub") and os.path.isfile("/usr/sbin/grub-install")
+            and os.path.isdir("/boot/grub")):
+        raise UserError("Il sistema non usa GRUB (Debian/Ubuntu): il clone avviabile non e' supportato")
+    try:
+        with open("/etc/crypttab", "r", encoding="utf-8", errors="replace") as f:
+            if any(l.strip() and not l.strip().startswith("#") for l in f):
+                raise UserError("Il disco di sistema e' cifrato (LUKS): clone avviabile non supportato")
+    except OSError:
+        pass
+    nodes = get_nodes(0)
+    root = primary_info("/", max_age=0)
+    node = _fill_uuid(_node_for_source(nodes, root["source"]))
+    if not node or node["type"] != "part":
+        raise UserError("Il volume di sistema non e' una partizione semplice (LVM/RAID/LUKS non supportati "
+                        "per il clone avviabile)")
+    if node["fstype"] not in BOOT_FS_OK:
+        raise UserError("Filesystem di sistema '%s' non supportato per il clone avviabile (ammessi: %s)"
+                        % (node["fstype"] or "sconosciuto", ", ".join(BOOT_FS_OK)))
+    if len(node["tops"]) != 1 or not node["uuid"]:
+        raise UserError("Impossibile identificare il disco di sistema")
+    uefi = os.path.isdir("/sys/firmware/efi")
+    info = {"uefi": uefi, "disk": next(iter(node["tops"])), "root_uuid": node["uuid"], "root_fs": node["fstype"],
+            "root_size": node["size"], "boot_sep": False, "boot_uuid": "", "boot_fs": "", "boot_size": 0,
+            "esp_uuid": "", "esp_size": 0}
+    if os.path.ismount("/boot"):
+        bn = _fill_uuid(_node_for_source(nodes, _mount_source("/boot")))
+        if not bn or bn["type"] != "part" or bn["fstype"] not in BOOT_FS_OK or not bn["uuid"]:
+            raise UserError("La partizione /boot non e' una partizione semplice ext/xfs: non supportata")
+        info.update(boot_sep=True, boot_uuid=bn["uuid"], boot_fs=bn["fstype"], boot_size=bn["size"])
+    if uefi:
+        esp = None
+        for mp in ("/boot/efi", "/efi"):
+            if os.path.ismount(mp):
+                en = _fill_uuid(_node_for_source(nodes, _mount_source(mp)))
+                if en and en["fstype"] == "vfat":
+                    esp = en
+                    break
+        if not esp:
+            raise UserError("Il server e' avviato in UEFI ma la partizione EFI non risulta montata in /boot/efi")
+        info.update(esp_uuid=esp["uuid"], esp_size=esp["size"])
+    need = [("sfdisk", "fdisk"), ("wipefs", "util-linux"), ("blkid", "util-linux"), ("mount", "util-linux"),
+            ("chroot", "coreutils"), (mkfs_cmd(info["root_fs"], "x", "x")[0], "e2fsprogs/xfsprogs")]
+    if uefi:
+        need.append(("mkfs.vfat", "dosfstools"))
+    missing = [pkg for tool, pkg in need if not shutil.which(tool)]
+    if missing:
+        raise UserError("Mancano degli strumenti per il clone avviabile: installa " +
+                        ", ".join(sorted(set(missing))) + " (sudo apt install ...)")
+    return info
+
+
+def plan_layout(info, disk_size):
+    table = "gpt" if (info["uefi"] or disk_size > TWO_TIB) else "dos"
+    parts = []
+    if info["uefi"]:
+        parts.append({"role": "esp", "size": max(512 * MiB, min(info["esp_size"], 2048 * MiB)), "fs": "vfat"})
+    elif table == "gpt":
+        parts.append({"role": "biosboot", "size": 1 * MiB, "fs": ""})
+    if info["boot_sep"]:
+        parts.append({"role": "boot", "size": max(1024 * MiB, info["boot_size"]), "fs": info["boot_fs"]})
+    parts.append({"role": "root", "size": None, "fs": info["root_fs"]})
+    fixed = sum(x["size"] or 0 for x in parts) + 2 * MiB
+    return {"table": table, "parts": parts, "root_size": disk_size - fixed}
+
+
+def sfdisk_script(layout):
+    lines = ["label: " + layout["table"]]
+    marked = False
+    for pt in layout["parts"]:
+        opts = []
+        if pt["size"]:
+            opts.append("size=%dMiB" % (pt["size"] // MiB))
+        if layout["table"] == "gpt":
+            opts.append("type=" + {"esp": GUID_ESP, "biosboot": GUID_BIOSBOOT}.get(pt["role"], GUID_LINUX))
+        else:
+            opts.append("type=83")
+            if pt["role"] in ("boot", "root") and not marked:
+                opts.append("bootable")
+                marked = True
+        lines.append(", ".join(opts))
+    return "\n".join(lines) + "\n"
+
+
+def part_labels(num):
+    return {"esp": "JUSTRAIDEFI", "boot": "JRBOOT%d" % num, "root": "JUSTRAID%d" % num}
+
+
+def prepare_disk(disk, layout, num):
+    """Cancella il disco, crea la tabella delle partizioni e formatta. Chiamare SOLO dopo tutti i controlli."""
+    nodes = get_nodes(0)
+    for child in list((nodes.get(disk) or {}).get("children", [])):
+        run(["wipefs", "-a", child], timeout=60)
+    rc, out, err = run(["wipefs", "-a", disk], timeout=120)
+    if rc != 0:
+        raise UserError("wipefs fallito: " + safe(err or out).strip()[-300:])
+    rc, out, err = run(["sfdisk", "--wipe", "always", "--wipe-partitions", "always", "-q", disk],
+                       timeout=120, input_text=sfdisk_script(layout))
+    if rc != 0:
+        raise UserError("Partizionamento fallito: " + safe(err or out).strip()[-300:])
+    run(["blockdev", "--rereadpt", disk], timeout=30)
+    run(["udevadm", "settle", "--timeout=10"], timeout=20)
+    paths = [part_path(disk, i + 1) for i in range(len(layout["parts"]))]
+    tried = False
+    for k in range(24):
+        if all(os.path.exists(x) for x in paths):
+            break
+        if not tried and k >= 3:
+            tried = True
+            run(["partx", "-a", disk], timeout=30)
+        time.sleep(0.5)
+    else:
+        raise UserError("Le nuove partizioni non sono comparse in /dev: riprova o riavvia il server")
+    labels = part_labels(num)
+    result = {}
+    for i, pt in enumerate(layout["parts"]):
+        role = pt["role"]
+        if role == "biosboot":
+            continue
+        rc, out, err = run(mkfs_cmd(pt["fs"], paths[i], labels[role]), timeout=1800)
+        if rc != 0:
+            raise UserError("Formattazione della partizione '%s' fallita: %s" % (role, safe(err or out).strip()[-300:]))
+        result[role] = {"path": paths[i], "fs": pt["fs"], "label": labels[role], "uuid": ""}
+    run(["udevadm", "settle", "--timeout=10"], timeout=20)
+    for role, r in result.items():
+        for _ in range(14):
+            pr = probe_device(r["path"])
+            if pr and pr["uuid"]:
+                r["uuid"] = pr["uuid"]
+                break
+            time.sleep(0.5)
+        if not r["uuid"]:
+            raise UserError("Impossibile leggere l'UUID della partizione '%s'" % role)
+    return result
+
+
+def _add_opt(opts, opt):
+    items = [x for x in opts.split(",") if x]
+    if opt.split("=")[0] not in [x.split("=")[0] for x in items]:
+        items.append(opt)
+    return ",".join(items)
+
+
+def transform_fstab(text, clone_uuids):
+    """fstab della primaria -> fstab del clone: UUID di root/boot/EFI sostituiti, swap disattivato,
+    altri dischi non indispensabili (nofail) cosi' il clone non si ferma in emergenza."""
+    out = []
+    for line in text.splitlines():
+        sline = line.strip()
+        if not sline or sline.startswith("#"):
+            out.append(line)
+            continue
+        f = sline.split()
+        if len(f) < 4:
+            out.append(line)
+            continue
+        dev, mnt, fs, opts, rest = f[0], f[1], f[2], f[3], f[4:]
+        if fs == "swap":
+            out.append("# JUSTRAID (swap non presente sulla copia): " + sline)
+            continue
+        role = ROLE_BY_MNT.get(mnt)
+        if role:
+            if role in clone_uuids:
+                dev = "UUID=" + clone_uuids[role]
+            else:
+                opts = _add_opt(opts, "nofail")
+        elif fs not in PSEUDO_FS and "bind" not in opts.split(","):
+            opts = _add_opt(opts, "nofail")
+            opts = _add_opt(opts, "x-systemd.device-timeout=10s")
+        out.append(" ".join([dev, mnt, fs, opts] + rest))
+    return "\n".join(out) + "\n"
+
+
+def _stat_sig(path):
+    try:
+        st = os.stat(path)
+        return "%s:%d:%d" % (path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return path + ":-"
+
+
+def boot_fingerprint():
+    items = []
+    try:
+        for name in sorted(os.listdir(_proot("/boot"))):
+            fp = os.path.join(_proot("/boot"), name)
+            if os.path.isfile(fp):
+                items.append(_stat_sig(fp))
+    except OSError:
+        pass
+    items.append(_stat_sig(_proot("/etc/default/grub")))
+    for d in ("/etc/default/grub.d", "/etc/grub.d"):
+        try:
+            for name in sorted(os.listdir(_proot(d))):
+                items.append(_stat_sig(os.path.join(_proot(d), name)))
+        except OSError:
+            pass
+    return hashlib.sha256("\n".join(items).encode("utf-8", "replace")).hexdigest()
+
+
+def grub_fingerprint():
+    items = [_stat_sig(_proot("/usr/sbin/grub-install"))]
+    for d in ("/usr/lib/grub/x86_64-efi", "/usr/lib/grub/i386-pc", "/usr/lib/shim",
+              "/usr/lib/grub/x86_64-efi-signed"):
+        items.append(_stat_sig(_proot(d)))
+    return hashlib.sha256("\n".join(items).encode("utf-8", "replace")).hexdigest()
+
+
+class ChrootBinds:
+    SPEC = (("/dev", "dev", ["--bind"]), ("devpts", "dev/pts", ["-t", "devpts"]),
+            ("proc", "proc", ["-t", "proc"]), ("sysfs", "sys", ["-t", "sysfs"]))
+
+    def __init__(self, mp):
+        self.mp = mp
+        self.done = []
+
+    def __enter__(self):
+        try:
+            for src, rel, opts in self.SPEC:
+                tgt = os.path.join(self.mp, rel)
+                os.makedirs(tgt, exist_ok=True)
+                rc, out, err = run(["mount"] + opts + [src, tgt], timeout=60)
+                if rc != 0:
+                    raise UserError("Montaggio di %s per il chroot fallito: %s" % (rel, safe(err or out).strip()))
+                self.done.append(tgt)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *a):
+        for tgt in reversed(self.done):
+            ok, err = _umount_retry(tgt, retries=3)
+            if not ok:
+                run(["umount", "-l", tgt], timeout=60)
+                L("warning", "Smontaggio rimandato per %s" % tgt)
+        self.done = []
+        return False
+
+
+def _clone_disk(sec):
+    node = resolve_node(get_nodes(0), sec["uuid"])
+    if not node or not node["tops"]:
+        raise UserError("Disco della secondaria non trovato")
+    return sorted(node["tops"])[0]
+
+
+def _grub_install(mp, bi, disk_dev):
+    if bi["uefi"]:
+        cmd = ["chroot", mp, "/usr/sbin/grub-install", "--target=x86_64-efi", "--efi-directory=/boot/efi",
+               "--removable", "--no-nvram", "--recheck"]
+    else:
+        cmd = ["chroot", mp, "/usr/sbin/grub-install", "--target=i386-pc", "--recheck", disk_dev]
+    rc, out, err = run(cmd, timeout=600)
+    if rc != 0:
+        raise UserError("grub-install non riuscito: " + safe(err or out).strip()[-400:])
+    if bi["uefi"]:
+        if not os.path.exists(os.path.join(mp, "boot/efi/EFI/BOOT/BOOTX64.EFI")):
+            raise UserError("grub-install non ha creato EFI/BOOT/BOOTX64.EFI sulla partizione EFI")
+    else:
+        try:
+            with open(disk_dev, "rb") as f:
+                if f.read(512)[510:512] != b"\x55\xaa":
+                    raise UserError("Il settore di avvio del disco non e' valido dopo grub-install")
+        except OSError as e:
+            raise UserError("Impossibile verificare il settore di avvio: %s" % (e.strerror or e))
+
+
+def _update_grub(mp, root_uuid):
+    rc, out, err = run(["chroot", mp, "/usr/bin/env", "GRUB_DISABLE_OS_PROBER=true", "/usr/sbin/update-grub"],
+                       timeout=600)
+    if rc != 0:
+        raise UserError("update-grub non riuscito: " + safe(err or out).strip()[-400:])
+    cfg = os.path.join(mp, "boot/grub/grub.cfg")
+    try:
+        with open(cfg, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        raise UserError("grub.cfg non creato nella copia")
+    if root_uuid.lower() not in text.lower():
+        raise UserError("grub.cfg generato non contiene l'UUID del disco clone: avvio non sicuro")
+
+
+def finalize_boot(mp, sec, bi, ctl):
+    """Rende avviabile la copia gia' montata in mp (cartelle di sistema, fstab, GRUB)."""
+    parts = sec.get("parts") or {}
+    roles = {r: x["uuid"] for r, x in parts.items() if r in ("root", "boot", "esp") and x.get("uuid")}
+    for d, mode in SKELETON:
+        path = os.path.join(mp, d)
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, mode)
+    try:
+        with open(_proot("/etc/fstab"), "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        raise UserError("Impossibile leggere /etc/fstab della primaria: %s" % (e.strerror or e))
+    new = transform_fstab(text, roles)
+    fst = os.path.join(mp, "etc", "fstab")
+    try:
+        with open(fst, "r", encoding="utf-8", errors="replace") as f:
+            old = f.read()
+    except OSError:
+        old = None
+    if old != new:
+        os.makedirs(os.path.dirname(fst), exist_ok=True)
+        tmp = fst + TMP_SUFFIX
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(new)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, fst)
+    ctl.check()
+    st = sec.get("boot_state") or {}
+    fp, gfp = boot_fingerprint(), grub_fingerprint()
+    esp_ok = (not bi["uefi"]) or os.path.exists(os.path.join(mp, "boot/efi/EFI/BOOT/BOOTX64.EFI"))
+    need_install = st.get("gfp") != gfp or not st.get("ok") or not esp_ok
+    need_cfg = need_install or st.get("fp") != fp or not os.path.exists(os.path.join(mp, "boot/grub/grub.cfg"))
+    did = []
+    if need_install or need_cfg:
+        for tool in ("usr/sbin/grub-install", "usr/sbin/update-grub", "usr/bin/env"):
+            if not os.path.exists(os.path.join(mp, tool)):
+                raise UserError("GRUB non e' ancora presente nella copia (%s): riprova al prossimo ciclo" % tool)
+        disk_dev = _clone_disk(sec)
+        with ChrootBinds(mp):
+            if need_install:
+                _grub_install(mp, bi, disk_dev)
+                did.append("GRUB installato")
+            ctl.check()
+            _update_grub(mp, roles["root"])
+            did.append("menu di avvio aggiornato")
+    return {"fp": fp, "gfp": gfp, "ok": True, "ts": time.time(), "did": did}
+
+
+def disk_signature(nodes, disk):
+    n = nodes.get(disk) or {}
+    return tuple(sorted((c, nodes[c]["uuid"], nodes[c]["fstype"], nodes[c]["label"], nodes[c]["size"])
+                        for c in n.get("children", []) if c in nodes))
 
 
 # ----------------------------------------------------------------------------
@@ -865,7 +1344,7 @@ def copy_file(src, dst, src_st, ctl, st):
         raise
 
 
-def sync_tree(src_root, dst_root, update_modified, ctl, st, mirror=False):
+def sync_tree(src_root, dst_root, update_modified, ctl, st, mirror=False, managed=()):
     src_root = os.path.realpath(src_root)
     excl = abs_excludes(src_root)
     if os.stat(src_root).st_dev == os.stat(dst_root).st_dev:
@@ -958,6 +1437,8 @@ def sync_tree(src_root, dst_root, update_modified, ctl, st, mirror=False):
                 continue
             dst = os.path.join(ddir, f)
             relf = os.path.join(rel, f) if rel else f
+            if relf in managed:
+                continue
             st["scanned"] += 1
             jadd(scanned=1)
             try:
@@ -1011,12 +1492,19 @@ def _count_items(path):
     return n
 
 
-def prune_extra(src_root, dst_root, ctl, st, force=False):
+def prune_extra(src_root, dst_root, ctl, st, force=False, managed=(), keep_prefix=()):
     """Cancella dalla secondaria cio' che non esiste piu' sulla primaria.
     Opera SOLO dentro dst_root: la primaria viene soltanto interrogata (lexists)."""
     src_root = os.path.realpath(src_root)
     dst_real = os.path.realpath(dst_root)
     excl = abs_excludes(src_root)
+    dst_dev = os.lstat(dst_real).st_dev
+
+    def holds_managed(reld):
+        """True se dentro reld ci sono file gestiti o prefissi da conservare (es. fstab del clone)."""
+        pref = reld + "/"
+        return (any(m.startswith(pref) for m in managed)
+                or any(k.startswith(pref) or pref.startswith(k) for k in keep_prefix))
 
     def skip(note):
         st["note"] = note
@@ -1048,6 +1536,14 @@ def prune_extra(src_root, dst_root, ctl, st, force=False):
             srcp = os.path.join(src_root, rel, d)
             if excluded_name(d) or srcp in excl:
                 continue
+            reld = os.path.join(rel, d) if rel else d
+            if any((reld + "/").startswith(kp) for kp in keep_prefix):
+                continue
+            try:
+                if os.lstat(dstp).st_dev != dst_dev:
+                    continue                    # punto di mount sulla secondaria (partizione EFI/boot, bind): non si tocca
+            except OSError:
+                continue
             total += 1
             if os.path.islink(dstp):
                 if not os.path.lexists(srcp):
@@ -1061,6 +1557,9 @@ def prune_extra(src_root, dst_root, ctl, st, force=False):
             if os.path.ismount(srcp):
                 continue                        # un altro volume montato sulla primaria: non si tocca
             if not os.path.lexists(srcp) or os.path.islink(srcp) or not os.path.isdir(srcp):
+                if holds_managed(reld):
+                    keep.append(d)              # non si cancella a blocco: si scende e si tolgono solo gli altri file
+                    continue
                 n = _count_items(dstp)
                 extra_dirs.append(dstp)
                 total += n - 1
@@ -1072,6 +1571,9 @@ def prune_extra(src_root, dst_root, ctl, st, force=False):
         dirnames[:] = keep
         for f in filenames:
             if excluded_name(f) or (rel == "" and f == MARKER_NAME):
+                continue
+            relf = os.path.join(rel, f) if rel else f
+            if relf in managed or any(relf.startswith(kp) for kp in keep_prefix):
                 continue
             fp = os.path.join(dirpath, f)
             if f.endswith(TMP_SUFFIX):
@@ -1171,7 +1673,7 @@ def run_cycle(trigger, force_delete=False):
         jset(index=i + 1, current=sec["name"], current_id=sec["id"], phase="preparazione", file="")
         res = {"id": sec["id"], "name": sec["name"], "status": "ok", "message": "",
                "new": 0, "updated": 0, "bytes": 0, "errors": 0, "scanned": 0, "deleted": 0, "blocked": 0,
-               "free": None, "total": None}
+               "free": None, "total": None, "boot": "", "boot_state": None, "boot_err": False}
         st = new_stats()
         stop = False
         try:
@@ -1183,15 +1685,47 @@ def run_cycle(trigger, force_delete=False):
             validate_primary_runtime(prim["path"])
             jset(phase="montaggio")
             with MountedSecondary(sec) as mnt:
+                bootable = bool(sec.get("bootable"))
+                bi = None
+                if bootable:
+                    try:
+                        bi = detect_boot_info()
+                        if bi["uefi"] != (sec.get("boot_mode") == "uefi"):
+                            raise UserError("la modalita' di avvio del server e' cambiata (UEFI/BIOS): "
+                                            "rimuovi e riaggiungi la secondaria")
+                    except UserError as e:
+                        bi = None
+                        res["boot"] = "Avvio non preparato: %s" % e
+                        res["boot_err"] = True
+                        L("warning", "%s: %s" % (sec["name"], res["boot"]))
+                managed = BOOT_MANAGED if bootable else ()
+                keep_prefix = BOOT_KEEP if bootable else ()
                 jset(phase="confronto e copia")
-                sync_tree(prim["path"], mnt.mp, upd_mod, ctl, st, mirror)
+                sync_tree(prim["path"], mnt.mp, upd_mod, ctl, st, mirror, managed)
                 if mirror:
                     jset(phase="cancellazioni", file="")
-                    prune_extra(prim["path"], mnt.mp, ctl, st, force_delete)
+                    prune_extra(prim["path"], mnt.mp, ctl, st, force_delete, managed, keep_prefix)
                     if st["conflicts"]:
                         st["conflicts"] = 0
                         jset(phase="seconda passata", file="")
-                        sync_tree(prim["path"], mnt.mp, upd_mod, ctl, st, mirror)
+                        sync_tree(prim["path"], mnt.mp, upd_mod, ctl, st, mirror, managed)
+                if bootable and "boot" in (sec.get("parts") or {}) and os.path.ismount("/boot"):
+                    jset(phase="copia di /boot", file="")
+                    bdst = os.path.join(mnt.mp, "boot")
+                    sync_tree("/boot", bdst, upd_mod, ctl, st, mirror, ("grub/grub.cfg",))
+                    if mirror:
+                        prune_extra("/boot", bdst, ctl, st, force_delete, ("grub/grub.cfg",), ("grub/",))
+                if bi:
+                    jset(phase="preparazione avvio", file="")
+                    try:
+                        state = finalize_boot(mnt.mp, sec, bi, ctl)
+                        res["boot_state"] = state
+                        res["boot"] = "Avvio pronto" + ((" (" + ", ".join(state["did"]) + ")") if state["did"] else "")
+                    except UserError as e:
+                        res["boot"] = "Avvio non pronto: %s" % e
+                        res["boot_err"] = True
+                        res["boot_state"] = dict(sec.get("boot_state") or {}, ok=False)
+                        L("error", "%s: %s" % (sec["name"], res["boot"]))
                 jset(phase="chiusura")
                 try:
                     du = shutil.disk_usage(mnt.mp)
@@ -1203,6 +1737,8 @@ def run_cycle(trigger, force_delete=False):
                 msgs.append("%d operazioni non riuscite" % st["errors"])
             if st["note"]:
                 msgs.append(st["note"])
+            if res["boot_err"]:
+                msgs.append(res["boot"])
             if msgs:
                 res["status"] = "warn"
                 res["message"] = "; ".join(msgs)
@@ -1239,7 +1775,10 @@ def run_cycle(trigger, force_delete=False):
                     s["last"] = {"ts": started, "status": r["status"], "message": r["message"],
                                  "new": r["new"], "updated": r["updated"], "bytes": r["bytes"],
                                  "deleted": r["deleted"], "blocked": r["blocked"],
-                                 "errors": r["errors"], "free": r["free"], "total": r["total"]}
+                                 "errors": r["errors"], "free": r["free"], "total": r["total"],
+                                 "boot": r.get("boot", "")}
+                    if r.get("boot_state"):
+                        s["boot_state"] = r["boot_state"]
     try:
         STORE.update(persist)
     except Exception as e:
@@ -1635,6 +2174,8 @@ def api_secondary_prepare(b):
         raise UserError("Seleziona una primaria valida")
     if not os.path.isdir(prim["path"]):
         raise UserError("La primaria non e' raggiungibile: " + prim["path"])
+    if b.get("bootable"):
+        return _prepare_bootable(cfg, prim, device)
     info = primary_info(prim["path"], max_age=0)
     fs = info["fstype"]
     if fs not in MKFS_SUPPORTED:
@@ -1674,10 +2215,120 @@ def api_secondary_prepare(b):
         PENDING[token] = {"device": device, "size": c["size"], "uuid": c["uuid"], "fstype": c["fstype"],
                           "label": c["label"], "primary_id": pid, "fs": fs, "adopt": adopt,
                           "exp": time.time() + 300}
+    ok_boot, why_boot = _boot_option(prim, c)
     return {"token": token, "device": device, "size": c["size"], "model": c["model"], "tran": c["tran"],
             "current_fs": c["fstype"], "current_label": c["label"], "target_fs": fs, "adopt": adopt,
             "will_format": not adopt, "primary": {"id": prim["id"], "name": prim["name"], "path": prim["path"]},
+            "bootable": False, "boot_option": {"available": ok_boot, "forced": False, "reason": why_boot},
             "warnings": warnings, "confirm_word": os.path.basename(device)}
+
+
+def _boot_option(prim, c):
+    """Il riquadro 'Includi ISO' e' disponibile? Ritorna (disponibile, motivo)."""
+    if os.path.realpath(prim["path"]) != "/":
+        return False, "serve come primaria il disco del sistema operativo (/)"
+    if c["type"] != "disk":
+        return False, "serve un disco intero, non una partizione"
+    if not c["whole_ok"]:
+        return False, c["whole_reason"]
+    try:
+        bi = detect_boot_info()
+        used = shutil.disk_usage("/").used
+        if plan_layout(bi, c["size"])["root_size"] < used:
+            return False, "il disco e' troppo piccolo per contenere il sistema (%s)" % fmt_bytes(used)
+    except UserError as e:
+        return False, str(e)
+    return True, ""
+
+
+def _prepare_bootable(cfg, prim, device):
+    if os.path.realpath(prim["path"]) != "/":
+        raise UserError("Il clone avviabile richiede come primaria il volume del sistema operativo (/)")
+    if not IS_ROOT:
+        raise UserError("Servono i permessi di root: avvia JUST RAID con sudo")
+    bi = detect_boot_info()
+    nodes = get_nodes(0)
+    cands = {c["path"]: c for c in list_candidates(cfg, nodes)}
+    c = cands.get(device)
+    if not c or c["type"] != "disk":
+        raise UserError("Per il clone avviabile scegli un disco intero")
+    if not c["whole_ok"]:
+        raise UserError("Disco non utilizzabile: " + c["whole_reason"])
+    layout = plan_layout(bi, c["size"])
+    used = shutil.disk_usage("/").used
+    if layout["root_size"] < used:
+        raise UserError("Il disco e' troppo piccolo: servono almeno %s per i dati del sistema (disponibili %s)"
+                        % (fmt_bytes(used), fmt_bytes(max(layout["root_size"], 0))))
+    labels = part_labels(cfg["counters"]["s"] + 1)
+    warnings = ["Verra' CANCELLATO L'INTERO DISCO %s e ripartizionato: %s." % (
+        device, "UEFI (partizione EFI + sistema)" if bi["uefi"] else "BIOS tradizionale")]
+    if c["parts"]:
+        warnings.append("Contiene attualmente: " + "; ".join(
+            "%s %s%s %s" % (os.path.basename(x["path"]), x["fstype"] or "-",
+                            (" '%s'" % x["label"]) if x["label"] else "", fmt_bytes(x["size"])) for x in c["parts"]))
+    warnings.append("Dopo la formattazione avvia un Check manuale per fare la prima copia: puo' richiedere molto tempo.")
+    warnings.append("Il clone si avvia dal BIOS/UEFI scegliendo questo disco come dispositivo di avvio "
+                    "(o automaticamente se il disco di sistema non c'e' piu').")
+    token = secrets.token_urlsafe(16)
+    forced = not bool(c["eligible"])
+    with PENDING_LOCK:
+        for k in [k for k, v in PENDING.items() if v["exp"] < time.time()]:
+            PENDING.pop(k, None)
+        PENDING[token] = {"device": device, "size": c["size"], "primary_id": prim["id"], "adopt": False,
+                          "bootable": True, "sig": disk_signature(nodes, device), "root_uuid": bi["root_uuid"],
+                          "uefi": bi["uefi"], "exp": time.time() + 300}
+    return {"token": token, "device": device, "size": c["size"], "model": c["model"], "tran": c["tran"],
+            "current_fs": "", "current_label": "", "target_fs": bi["root_fs"], "adopt": False, "will_format": True,
+            "bootable": True, "boot_mode": "uefi" if bi["uefi"] else "bios", "table": layout["table"],
+            "boot_option": {"available": True, "forced": forced, "reason": ""},
+            "layout": [{"role": x["role"], "size": x["size"] if x["size"] else layout["root_size"],
+                        "fs": x["fs"], "label": labels.get(x["role"], "")} for x in layout["parts"]],
+            "primary": {"id": prim["id"], "name": prim["name"], "path": prim["path"]},
+            "warnings": warnings, "confirm_word": os.path.basename(device)}
+
+
+def _do_confirm_bootable(pend):
+    cfg = STORE.snapshot()
+    prim = next((x for x in cfg["primaries"] if x["id"] == pend["primary_id"]), None)
+    if not prim or os.path.realpath(prim["path"]) != "/":
+        raise UserError("La primaria selezionata non e' piu' il volume di sistema")
+    dev = pend["device"]
+    nodes = get_nodes(0)
+    cands = {c["path"]: c for c in list_candidates(cfg, nodes)}
+    c = cands.get(dev)
+    if (not c or c["type"] != "disk" or not c["whole_ok"] or c["size"] != pend["size"]
+            or disk_signature(nodes, dev) != pend["sig"]):
+        raise UserError("Il disco e' cambiato dopo la selezione: ripeti l'operazione")
+    bi = detect_boot_info()
+    if bi["root_uuid"] != pend["root_uuid"] or bi["uefi"] != pend["uefi"]:
+        raise UserError("Il sistema e' cambiato dopo la selezione: ripeti l'operazione")
+    layout = plan_layout(bi, c["size"])
+    num = cfg["counters"]["s"] + 1
+    sid = "s%d" % num
+    L("warning", "CLONE AVVIABILE: cancello e riparto l'intero disco %s (%s)" % (dev, "UEFI" if bi["uefi"] else "BIOS"))
+    parts = prepare_disk(dev, layout, num)
+    root = parts["root"]
+    entry = {"id": sid, "name": "Secondaria %d" % num, "uuid": root["uuid"], "fstype": root["fs"],
+             "label": root["label"], "primary_id": prim["id"], "size": c["size"], "model": c["model"],
+             "added": time.time(), "last": None, "bootable": True, "disk": dev,
+             "boot_mode": "uefi" if bi["uefi"] else "bios", "table": layout["table"],
+             "parts": {r: {"uuid": x["uuid"], "path": x["path"], "fs": x["fs"]} for r, x in parts.items()},
+             "boot_state": {}}
+    with MountedSecondary(entry) as mnt:
+        marker = os.path.join(mnt.mp, MARKER_NAME)
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                json.dump({"id": sid, "primary": "/", "bootable": True, "created": time.time(),
+                           "by": "JUST RAID " + VERSION}, f)
+        except OSError as e:
+            raise UserError("Scrittura di prova fallita sulla nuova unita': %s" % (e.strerror or e))
+
+    def fn(d):
+        d["counters"]["s"] = max(d["counters"]["s"], num)
+        d["secondaries"].append(entry)
+    STORE.update(fn)
+    L("info", "Secondaria avviabile '%s' creata su %s (%s)" % (entry["name"], dev, entry["boot_mode"].upper()))
+    return {"secondary": entry, "formatted": True, "bootable": True}
 
 
 def api_secondary_confirm(b):
@@ -1698,6 +2349,8 @@ def api_secondary_confirm(b):
 
 
 def _do_confirm(pend):
+    if pend.get("bootable"):
+        return _do_confirm_bootable(pend)
     cfg = STORE.snapshot()
     prim = next((p for p in cfg["primaries"] if p["id"] == pend["primary_id"]), None)
     if not prim:
@@ -2094,7 +2747,9 @@ header.top{display:flex;align-items:center;justify-content:space-between;gap:16p
 .infobox{border-left:3px solid var(--cyan);background:rgba(0,240,255,.07);padding:10px 12px}
 .drow{display:grid;grid-template-columns:24px 1.1fr .7fr 1fr 1fr;gap:8px;align-items:center;padding:7px 8px;border:1px solid var(--line);margin-top:6px;cursor:pointer;font-size:12px}
 .drow:hover:not(.off){border-color:var(--cyan)} .drow.off{opacity:.45;cursor:not-allowed}
-.drow .dn{color:var(--cyan)} .drow .why{grid-column:2/-1;color:var(--mag)}
+.drow .dn{color:var(--cyan)} .drow .why{grid-column:2/-1;color:var(--mag)} .drow .note{grid-column:2/-1;color:var(--dim);font-size:12px}
+.isobox{border:1px dashed var(--line);padding:8px 12px;margin:6px 0}
+.ln.bad{color:var(--mag)}
 @media(max-width:620px){.drow{grid-template-columns:24px 1fr 1fr}}
 #toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:200;max-width:min(420px,calc(100vw - 32px))}
 .toast{padding:10px 14px;background:var(--panel2);border-left:3px solid var(--cyan);box-shadow:0 0 18px rgba(0,0,0,.6);word-break:break-word}
@@ -2295,12 +2950,13 @@ function renderUnits(){
     var space = (s.total != null && s.free != null) ? " · liberi " + fmtBytes(s.free) + " di " + fmtBytes(s.total) : (s.last && s.last.free != null ? " · liberi " + fmtBytes(s.last.free) + " di " + fmtBytes(s.last.total) + " all'ultimo ciclo" : "");
     X.append(h("div", {class: "card" + (active ? " active" : "")},
       h("div", {class: "row"},
-        h("div", null, h("span", {class: "nm"}, s.name), h("span", {class: "tag " + (s.connected ? "ok" : "bad")}, s.connected ? "collegata" : "scollegata"), s.mounted_at ? h("span", {class: "tag"}, "montata") : null),
+        h("div", null, h("span", {class: "nm"}, s.name), h("span", {class: "tag " + (s.connected ? "ok" : "bad")}, s.connected ? "collegata" : "scollegata"), s.mounted_at ? h("span", {class: "tag"}, "montata") : null, s.bootable ? h("span", {class: "tag ok"}, "avviabile " + (s.boot_mode || "").toUpperCase()) : null),
         h("button", {class: "trash", onclick: function(){ removeUnit("/api/secondary/remove", s.id, "Rimuovere la secondaria '" + s.name + "' dalla configurazione? I dati sul disco restano intatti."); }}, "Rimuovi")),
       h("div", {class: "link"}),
       h("div", {class: "pth"}, (prim ? prim.name : "primaria mancante") + "  ▶  " + s.name),
       h("div", {class: "ln"}, [s.device, s.fstype, s.label, s.model].filter(Boolean).join(" · ") + (s.size ? " · " + fmtBytes(s.size) : "") + space),
-      h("div", {class: "ln"}, last)));
+      h("div", {class: "ln"}, last),
+      s.bootable ? h("div", {class: "ln" + ((s.last && /non /.test(s.last.boot || "")) ? " bad" : "")}, s.last && s.last.boot ? s.last.boot : "Avvio: in attesa della prima copia") : null));
   });
 }
 async function removeUnit(path, id, msg){
@@ -2463,45 +3119,75 @@ async function addSecondary(){
   var body = h("div", {class: "mbody"});
   var pSel = h("select", {class: "in", "aria-label": "Primaria"}, S.cfg.primaries.map(function(p){ return h("option", {value: p.id}, p.name + " — " + p.path); }));
   var err = h("div", {class: "err"});
+  var list = h("div", null);
+  var ROLE = {esp: "Partizione EFI", biosboot: "BIOS boot", boot: "/boot", root: "Sistema (/)"};
+  function isOS(){ var p = S.cfg.primaries.filter(function(x){ return x.id === pSel.value; })[0]; return !!p && p.path === "/"; }
+  function usable(d){ return d.eligible || (isOS() && d.type === "disk" && d.whole_ok); }
   var next = h("button", {class: "btn", disabled: true, onclick: async function(){
     err.textContent = ""; next.disabled = true;
-    try { var plan = await api("/api/secondary/prepare", {device: sel.path, primary_id: pSel.value}); planView(plan); return; }
+    try { var plan = await api("/api/secondary/prepare", {device: sel.path, primary_id: pSel.value, bootable: !sel.eligible}); planView(plan); return; }
     catch (e) { err.textContent = e.message; }
     next.disabled = false; }}, "Avanti");
-  var rows = devs.map(function(d){
-    return h("label", {class: "drow" + (d.eligible ? "" : " off")},
-      h("input", {type: "radio", name: "dev", disabled: !d.eligible, onchange: function(){ sel = d; next.disabled = false; }}),
-      h("span", {class: "dn"}, d.path), h("span", null, fmtBytes(d.size)),
-      h("span", {class: "dim"}, [d.model, d.tran].filter(Boolean).join(" ") || "-"),
-      h("span", {class: "dim"}, [d.fstype, d.label].filter(Boolean).join(" · ") || "vuoto"),
-      d.eligible ? null : h("span", {class: "why"}, d.reason));
-  });
+  function drawRows(){
+    if (sel && !usable(sel)) sel = null;
+    next.disabled = !sel;
+    list.replaceChildren();
+    if (!devs.length){ list.append(h("div", {class: "empty"}, "Nessun dispositivo rilevato.")); return; }
+    devs.forEach(function(d){
+      var ok = usable(d), whole = !d.eligible && ok, why = "";
+      if (ok) why = whole ? "disco intero: verrà cancellato per creare un clone avviabile" : "";
+      else why = (d.type === "disk" && d.whole_reason && isOS()) ? d.reason + " · " + d.whole_reason : d.reason;
+      list.append(h("label", {class: "drow" + (ok ? "" : " off")},
+        h("input", {type: "radio", name: "dev", disabled: !ok, checked: sel === d, onchange: function(){ sel = d; next.disabled = false; }}),
+        h("span", {class: "dn"}, d.path), h("span", null, fmtBytes(d.size)),
+        h("span", {class: "dim"}, [d.model, d.tran].filter(Boolean).join(" ") || "-"),
+        h("span", {class: "dim"}, [d.fstype, d.label].filter(Boolean).join(" · ") || "vuoto"),
+        why ? h("span", {class: ok ? "note" : "why"}, why) : null));
+    });
+  }
+  pSel.addEventListener("change", drawRows);
+  drawRows();
   function planView(plan){
     var typed = h("input", {type: "text", class: "in", placeholder: plan.confirm_word, autocomplete: "off", spellcheck: "false"});
     var perr = h("div", {class: "err"});
+    var isBoot = !!plan.bootable, bo = plan.boot_option || {available: false, forced: false, reason: ""};
+    var label = plan.will_format ? (isBoot ? "Cancella il disco e crea il clone" : "Formatta e aggiungi") : "Aggiungi";
     var go = h("button", {class: "btn " + (plan.will_format ? "danger" : ""), disabled: plan.will_format, onclick: async function(){
       perr.textContent = ""; go.disabled = true; typed.disabled = true;
       go.textContent = plan.will_format ? "Formattazione in corso..." : "Registrazione...";
-      try { var r = await api("/api/secondary/confirm", {token: plan.token, typed: typed.value}); M.close(); toast(r.formatted ? "Unità formattata e aggiunta" : "Unità aggiunta", "ok"); refresh(); return; }
+      try { var r = await api("/api/secondary/confirm", {token: plan.token, typed: typed.value}); M.close(); toast(r.bootable ? "Disco preparato: avvia un Check manuale per la prima copia" : (r.formatted ? "Unità formattata e aggiunta" : "Unità aggiunta"), "ok"); refresh(); return; }
       catch (e) { perr.textContent = e.message; }
-      go.textContent = plan.will_format ? "Formatta e aggiungi" : "Aggiungi"; typed.disabled = false; go.disabled = plan.will_format && typed.value.trim() !== plan.confirm_word; }}, plan.will_format ? "Formatta e aggiungi" : "Aggiungi");
+      go.textContent = label; typed.disabled = false; go.disabled = plan.will_format && typed.value.trim() !== plan.confirm_word; }}, label);
     typed.addEventListener("input", function(){ go.disabled = typed.value.trim() !== plan.confirm_word; });
     var back = h("button", {class: "btn ghost", onclick: function(){ body.replaceChildren(step1); }}, "Indietro");
-    var info = plan.will_format
-      ? h("div", {class: "warnbox"}, h("b", null, "Attenzione: " + plan.device + " verrà FORMATTATO in " + plan.target_fs + "."), h("div", null, "Tutti i dati presenti (" + fmtBytes(plan.size) + (plan.model ? ", " + plan.model : "") + ") andranno persi. Sarà la primaria '" + plan.primary.name + "' a essere replicata qui."))
-      : h("div", {class: "infobox"}, plan.device + " è già un'unità JUST RAID (" + plan.target_fs + ", etichetta " + plan.current_label + "): verrà solo registrata, senza formattare.");
+    var iso = h("input", {type: "checkbox", id: "iso", checked: isBoot, disabled: !bo.available || bo.forced, onchange: async function(){
+      perr.textContent = ""; iso.disabled = true;
+      try { var p2 = await api("/api/secondary/prepare", {device: plan.device, primary_id: plan.primary.id, bootable: iso.checked}); planView(p2); return; }
+      catch (e) { perr.textContent = e.message; iso.checked = !iso.checked; }
+      iso.disabled = false; }});
+    var isoBox = h("div", {class: "isobox"},
+      h("div", {class: "fld"}, iso, h("label", {for: "iso"}, "Includi ISO")),
+      h("div", {class: "dim small"}, (bo.available || isBoot)
+        ? "Copia anche il sistema operativo e il bootloader della primaria, con le stesse impostazioni, così il server può avviarsi da questa unità. Non scarica nulla: usa il sistema già installato." + (bo.forced ? " (Obbligatorio: il disco contiene partizioni.)" : "")
+        : "Non disponibile per questa unità: " + bo.reason));
+    var info;
+    if (isBoot) info = h("div", {class: "infobox"}, h("b", null, "Clone avviabile di '" + plan.primary.name + "' su " + plan.device + " (" + plan.boot_mode.toUpperCase() + ")"),
+      plan.layout.map(function(x){ return h("div", {class: "dim small"}, (ROLE[x.role] || x.role) + " · " + fmtBytes(x.size) + (x.fs ? " · " + x.fs : "") + (x.label ? " · " + x.label : "")); }));
+    else if (plan.will_format) info = h("div", {class: "warnbox"}, h("b", null, "Attenzione: " + plan.device + " verrà FORMATTATO in " + plan.target_fs + "."), h("div", null, "Tutti i dati presenti (" + fmtBytes(plan.size) + (plan.model ? ", " + plan.model : "") + ") andranno persi. Sarà la primaria '" + plan.primary.name + "' a essere replicata qui."));
+    else info = h("div", {class: "infobox"}, plan.device + " è già un'unità JUST RAID (" + plan.target_fs + ", etichetta " + plan.current_label + "): verrà solo registrata, senza formattare.");
     body.replaceChildren();
-    add(body, [info,
+    add(body, [info, isoBox,
       plan.warnings.map(function(w){ return h("div", {class: "warnbox"}, w); }),
       plan.will_format ? h("div", {class: "dim small"}, "Per confermare scrivi esattamente: " + plan.confirm_word) : null,
       plan.will_format ? typed : null, perr, h("div", {class: "fld"}, back, go)]);
   }
   var step1 = h("div", {style: "display:flex;flex-direction:column;gap:8px"},
-    h("div", {class: "infobox"}, "Scegli la partizione o il disco vuoto da usare. Alla prima selezione verrà formattato con lo stesso filesystem della primaria (con conferma)."),
-    h("div", {class: "dim small"}, "Replica della primaria:"), pSel, rows.length ? rows : h("div", {class: "empty"}, "Nessun dispositivo rilevato."), err, next);
+    h("div", {class: "infobox"}, "Scegli la partizione o il disco da usare. Alla prima selezione verrà formattato con lo stesso filesystem della primaria (con conferma). Se la primaria è il disco di sistema potrai includere anche il sistema avviabile."),
+    h("div", {class: "dim small"}, "Replica della primaria:"), pSel, list, err, next);
   body.append(step1);
   M = modal("Aggiungi unità secondaria", body);
 }
+
 async function refresh(){
   try {
     S = await api("/api/state"); S._t0 = performance.now();
